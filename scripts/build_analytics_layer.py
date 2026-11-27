@@ -25,7 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 PROCESSED_PATH = PROJECT_ROOT / "data" / "processed"
 
-DATABASE_PATH = PROJECT_ROOT / "data" / "vasco.duckdb"
+DATABASE_PATH = PROJECT_ROOT / "database" / "football.duckdb"
 
 SQL_VIEWS_PATH = PROJECT_ROOT / "sql" / "views"
 
