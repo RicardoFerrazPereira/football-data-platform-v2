@@ -1,0 +1,6 @@
+# Bibliotecas do projeto:
+
+duckdb
+pandas
+pyarrow
+playwright
