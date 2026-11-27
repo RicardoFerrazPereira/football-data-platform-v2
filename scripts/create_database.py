@@ -13,7 +13,6 @@ PROCESSED_PATH = PROJECT_ROOT / "data" / "processed"
 
 DATABASE_PATH = (
     PROJECT_ROOT
-    / "analytics"
     / "database"
     / "football.duckdb"
 )
