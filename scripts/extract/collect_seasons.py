@@ -1,9 +1,9 @@
-
+import argparse
 import json
 import logging
-import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import (
     sync_playwright,
@@ -28,53 +28,71 @@ logger = logging.getLogger(__name__)
 # CONFIG
 # =====================================
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 BASE_URL = "https://www.sofascore.com/api/v1"
+DEFAULT_TEAM_ID = 1974
 
-# Aceita TEAM_ID via argumento ou utiliza o Vasco como padrão.
-TEAM_ID = int(sys.argv[1]) if len(sys.argv) > 1 else 1974
+TOURNAMENTS_PATH = PROJECT_ROOT / "data" / "raw" / "tournaments"
 
-# Arquivo de torneios produzido pelo coletor anterior.
-TOURNAMENTS_PATH = Path(
-    f"data/raw/tournaments/team_{TEAM_ID}_tournaments.json"
-)
+SAVE_PATH = PROJECT_ROOT / "data" / "raw" / "seasons"
+RAW_PATH = SAVE_PATH / "raw"
 
-# Diretórios de armazenamento.
-RAW_PATH = Path("data/raw/seasons/raw")
-SAVE_PATH = Path("data/raw/seasons")
-
-RAW_PATH.mkdir(parents=True, exist_ok=True)
-SAVE_PATH.mkdir(parents=True, exist_ok=True)
-
-# Configurações do navegador.
-HEADLESS = False
+HEADLESS = True
 TIMEOUT = 60000
-
-# Intervalo entre as requisições.
 SLEEP_BETWEEN_REQUESTS = 1
 
-logger.info(f"Coletando seasons para TEAM_ID: {TEAM_ID}")
+
+# =====================================
+# ARGUMENTS
+# =====================================
+
+def parse_arguments() -> argparse.Namespace:
+    """Interpreta os argumentos utilizados na execução do coletor."""
+
+    parser = argparse.ArgumentParser(
+        description="Coleta temporadas dos torneios de uma equipe no Sofascore."
+    )
+
+    parser.add_argument(
+        "team_id",
+        nargs="?",
+        type=int,
+        default=DEFAULT_TEAM_ID,
+        help=f"Identificador da equipe no Sofascore (padrão: {DEFAULT_TEAM_ID}).",
+    )
+
+    args = parser.parse_args()
+
+    if args.team_id <= 0:
+        parser.error("O TEAM_ID deve ser um número inteiro positivo.")
+
+    return args
 
 
 # =====================================
 # LOAD TOURNAMENTS
 # =====================================
 
-def load_tournaments():
+def load_tournaments(team_id: int) -> list[dict[str, Any]]:
     """
-    Carrega a lista de torneios normalizados.
+    Carrega os torneios normalizados produzidos pelo coletor anterior.
 
-    O arquivo é produzido pelo collect_tournaments.py.
-    A função valida sua existência e sua estrutura antes
-    de iniciar qualquer requisição.
+    Valida a existência do arquivo, sua estrutura e os campos
+    necessários antes de iniciar as requisições.
     """
 
-    if not TOURNAMENTS_PATH.exists():
+    tournaments_file = (
+        TOURNAMENTS_PATH / f"team_{team_id}_tournaments.json"
+    )
+
+    if not tournaments_file.exists():
         raise FileNotFoundError(
-            f"Arquivo de torneios não encontrado: {TOURNAMENTS_PATH}\n"
-            f"Execute primeiro: python collect_tournaments.py {TEAM_ID}"
+            f"Arquivo de torneios não encontrado: {tournaments_file}\n"
+            f"Execute primeiro o coletor de torneios para o TEAM_ID {team_id}."
         )
 
-    with open(TOURNAMENTS_PATH, "r", encoding="utf-8") as file:
+    with tournaments_file.open("r", encoding="utf-8") as file:
         tournaments = json.load(file)
 
     if not isinstance(tournaments, list):
@@ -88,11 +106,9 @@ def load_tournaments():
             "A coleta de temporadas foi interrompida."
         )
 
-    # Verifica se os registros possuem os campos necessários.
     valid_tournaments = []
 
     for tournament in tournaments:
-
         if not isinstance(tournament, dict):
             logger.warning("Registro de torneio inválido. Ignorando.")
             continue
@@ -102,7 +118,8 @@ def load_tournaments():
 
         if tournament_id is None or not tournament_name:
             logger.warning(
-                f"Torneio sem ID ou nome. Registro ignorado: {tournament}"
+                "Torneio sem ID ou nome. Registro ignorado: %s",
+                tournament,
             )
             continue
 
@@ -113,9 +130,7 @@ def load_tournaments():
             "Nenhum torneio válido foi encontrado no arquivo."
         )
 
-    logger.info(
-        f"Torneios carregados: {len(valid_tournaments)}"
-    )
+    logger.info("TORNEIOS CARREGADOS: %s", len(valid_tournaments))
 
     return valid_tournaments
 
@@ -124,16 +139,13 @@ def load_tournaments():
 # LOAD EXISTING SEASONS
 # =====================================
 
-def load_existing_seasons():
+def load_existing_seasons() -> list[dict[str, Any]]:
     """
-    Carrega as temporadas consolidadas de uma execução anterior.
+    Carrega as temporadas consolidadas de execuções anteriores.
 
-    Esses dados serão utilizados para preservar as temporadas
-    dos torneios cuja coleta falhar nesta execução.
-
-    Se o arquivo não existir, inicia com uma lista vazia.
-    Se existir, mas estiver inválido, interrompe o processo
-    para evitar sobrescrever dados que não puderam ser lidos.
+    Os dados anteriores são preservados para os torneios cuja coleta
+    falhar. Um arquivo existente com estrutura inválida interrompe
+    o processo para evitar perda de dados.
     """
 
     save_file = SAVE_PATH / "seasons.json"
@@ -145,7 +157,7 @@ def load_existing_seasons():
         )
         return []
 
-    with open(save_file, "r", encoding="utf-8") as file:
+    with save_file.open("r", encoding="utf-8") as file:
         existing_seasons = json.load(file)
 
     if not isinstance(existing_seasons, list):
@@ -155,7 +167,8 @@ def load_existing_seasons():
         )
 
     logger.info(
-        f"Temporadas existentes carregadas: {len(existing_seasons)}"
+        "TEMPORADAS EXISTENTES CARREGADAS: %s",
+        len(existing_seasons),
     )
 
     return existing_seasons
@@ -165,18 +178,20 @@ def load_existing_seasons():
 # REQUEST
 # =====================================
 
-def fetch_seasons(page, tournament_id, tournament_name):
+def fetch_seasons(
+    page: Any,
+    tournament_id: int,
+    tournament_name: str,
+) -> dict[str, Any]:
     """
     Consulta as temporadas de um torneio utilizando Playwright.
 
     Recebe uma página já aberta do Chromium, permitindo reutilizar
-    o mesmo navegador durante toda a coleta.
+    o navegador durante toda a coleta.
 
-    Retorna o JSON recebido quando a resposta é válida.
-
-    Em caso de erro HTTP, timeout ou estrutura inválida,
-    propaga a exceção para que o torneio seja contabilizado
-    como uma coleta malsucedida.
+    Interrompe a execução do processo quando identifica HTTP 403
+    ou 429, evitando continuar as requisições após uma recusa
+    de acesso ou sinalização de limite de requisições.
     """
 
     url = (
@@ -185,8 +200,9 @@ def fetch_seasons(page, tournament_id, tournament_name):
     )
 
     logger.info(
-        f"Consultando seasons: {tournament_name} "
-        f"(ID: {tournament_id})"
+        "CONSULTANDO SEASONS: %s (ID: %s)",
+        tournament_name,
+        tournament_id,
     )
 
     try:
@@ -203,7 +219,7 @@ def fetch_seasons(page, tournament_id, tournament_name):
 
         status_code = response.status
 
-        logger.info(f"STATUS: {status_code}")
+        logger.info("STATUS CODE: %s", status_code)
 
         if status_code in (403, 429):
             raise PermissionError(
@@ -237,15 +253,17 @@ def fetch_seasons(page, tournament_id, tournament_name):
 
         return data
 
-    except PlaywrightTimeoutError as error:
-        logger.error(
-            f"TIMEOUT no torneio {tournament_name}: {error}"
+    except PlaywrightTimeoutError:
+        logger.exception(
+            "TIMEOUT durante a consulta do torneio %s.",
+            tournament_name,
         )
         raise
 
-    except Exception as error:
-        logger.error(
-            f"Falha ao consultar {tournament_name}: {error}"
+    except Exception:
+        logger.exception(
+            "Falha ao consultar o torneio %s.",
+            tournament_name,
         )
         raise
 
@@ -254,23 +272,24 @@ def fetch_seasons(page, tournament_id, tournament_name):
 # SAVE JSON
 # =====================================
 
-def save_json(data, file_path):
+def save_json(data: Any, file_path: Path) -> None:
     """
-    Salva os dados JSON de maneira atômica.
+    Salva dados JSON de maneira atômica.
 
-    Primeiro grava o conteúdo em um arquivo temporário.
-    Após a gravação bem-sucedida, substitui o arquivo definitivo.
+    Primeiro grava em um arquivo temporário e, após a gravação
+    bem-sucedida, substitui o arquivo definitivo.
 
-    Assim, uma interrupção durante a gravação não deixa
-    o arquivo definitivo parcialmente escrito.
+    O diretório de destino é criado automaticamente.
     """
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
 
     temp_file = file_path.with_suffix(
         file_path.suffix + ".tmp"
     )
 
     try:
-        with open(temp_file, "w", encoding="utf-8") as file:
+        with temp_file.open("w", encoding="utf-8") as file:
             json.dump(
                 data,
                 file,
@@ -280,12 +299,10 @@ def save_json(data, file_path):
 
         temp_file.replace(file_path)
 
-        logger.info(f"Arquivo salvo: {file_path}")
+        logger.info("ARQUIVO SALVO: %s", file_path)
 
     except Exception:
-        if temp_file.exists():
-            temp_file.unlink()
-
+        temp_file.unlink(missing_ok=True)
         raise
 
 
@@ -293,32 +310,32 @@ def save_json(data, file_path):
 # NORMALIZATION
 # =====================================
 
-def normalize_seasons(data, tournament_id, tournament_name):
+def normalize_seasons(
+    data: dict[str, Any],
+    tournament_id: int,
+    tournament_name: str,
+) -> list[dict[str, Any]]:
     """
     Normaliza as temporadas retornadas pela API.
 
-    Mantém os campos utilizados anteriormente pelo projeto:
-
-    - season_id
-    - season_name
-    - year
-    - tournament_id
-    - tournament_name
-
-    O ID e o nome do torneio são adicionados a cada temporada
-    para permitir relacionamentos posteriores no DuckDB.
+    Acrescenta o identificador e o nome do torneio a cada registro,
+    permitindo relacionamentos posteriores no DuckDB.
     """
 
     seasons_data = data.get("seasons", [])
 
+    if not isinstance(seasons_data, list):
+        raise ValueError(
+            "Não foi possível normalizar: seasons não é uma lista."
+        )
+
     normalized_seasons = []
 
     for season in seasons_data:
-
         if not isinstance(season, dict):
             logger.warning(
-                f"Temporada inválida no torneio {tournament_id}. "
-                "Registro ignorado."
+                "Temporada inválida no torneio %s. Registro ignorado.",
+                tournament_id,
             )
             continue
 
@@ -326,8 +343,8 @@ def normalize_seasons(data, tournament_id, tournament_name):
 
         if season_id is None:
             logger.warning(
-                f"Temporada sem ID no torneio {tournament_id}. "
-                "Registro ignorado."
+                "Temporada sem ID no torneio %s. Registro ignorado.",
+                tournament_id,
             )
             continue
 
@@ -342,7 +359,8 @@ def normalize_seasons(data, tournament_id, tournament_name):
         )
 
     logger.info(
-        f"Seasons encontradas: {len(normalized_seasons)}"
+        "TEMPORADAS NORMALIZADAS: %s",
+        len(normalized_seasons),
     )
 
     return normalized_seasons
@@ -352,18 +370,19 @@ def normalize_seasons(data, tournament_id, tournament_name):
 # REMOVE DUPLICATES
 # =====================================
 
-def remove_duplicates(seasons):
+def remove_duplicates(
+    seasons: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """
     Remove temporadas duplicadas utilizando season_id como chave.
 
-    A ordem original dos registros é preservada.
-    Caso um ID apareça mais de uma vez, prevalece o último registro.
+    Preserva a ordem original dos registros. Quando um ID aparece
+    mais de uma vez, prevalece o último registro encontrado.
     """
 
     clean_seasons = {}
 
     for season in seasons:
-
         season_id = season.get("season_id")
 
         if season_id is None:
@@ -374,7 +393,8 @@ def remove_duplicates(seasons):
     result = list(clean_seasons.values())
 
     logger.info(
-        f"TOTAL APÓS DEDUPLICAÇÃO: {len(result)}"
+        "TEMPORADAS APÓS DEDUPLICAÇÃO: %s",
+        len(result),
     )
 
     return result
@@ -385,28 +405,18 @@ def remove_duplicates(seasons):
 # =====================================
 
 def merge_seasons(
-    existing_seasons,
-    collected_seasons,
-    successful_tournament_ids,
-):
+    existing_seasons: list[dict[str, Any]],
+    collected_seasons: list[dict[str, Any]],
+    successful_tournament_ids: list[int],
+) -> list[dict[str, Any]]:
     """
     Consolida temporadas novas com os dados anteriores.
 
-    Regras:
+    Torneios coletados com sucesso são atualizados com os dados novos.
+    Torneios cuja coleta falhou mantêm os registros anteriores.
 
-    1. Torneios coletados com sucesso:
-       utiliza os dados recém-coletados, substituindo os registros
-       anteriores daquele torneio.
-
-    2. Torneios cuja coleta falhou:
-       preserva os registros existentes.
-
-    3. Registros antigos sem tournament_id:
-       preserva para evitar perda de dados não identificados.
-
-    Uma resposta válida com lista vazia também é considerada
-    sucesso: nesse caso, as temporadas anteriores daquele torneio
-    não são mantidas.
+    Uma resposta válida com lista vazia também representa sucesso:
+    nesse caso, os registros anteriores daquele torneio são removidos.
     """
 
     successful_ids = set(successful_tournament_ids)
@@ -414,41 +424,36 @@ def merge_seasons(
     preserved_seasons = []
 
     for season in existing_seasons:
-
         if not isinstance(season, dict):
             logger.warning(
-                "Registro antigo inválido encontrado. "
-                "Preservando o registro."
+                "Registro antigo inválido encontrado. Preservando registro."
             )
             preserved_seasons.append(season)
             continue
 
         tournament_id = season.get("tournament_id")
 
-        # Mantém temporadas de torneios que falharam.
-        # Também preserva registros sem identificação do torneio.
         if (
             tournament_id is None
             or tournament_id not in successful_ids
         ):
             preserved_seasons.append(season)
 
-    # Junta os dados preservados com os dados recém-coletados.
     merged_seasons = preserved_seasons + collected_seasons
 
-    # Remove possíveis duplicatas pelo identificador da temporada.
     clean_seasons = remove_duplicates(merged_seasons)
 
     logger.info(
-        f"Temporadas preservadas: {len(preserved_seasons)}"
+        "TEMPORADAS ANTERIORES PRESERVADAS: %s",
+        len(preserved_seasons),
     )
-
     logger.info(
-        f"Temporadas novas coletadas: {len(collected_seasons)}"
+        "TEMPORADAS NOVAS COLETADAS: %s",
+        len(collected_seasons),
     )
-
     logger.info(
-        f"Total consolidado: {len(clean_seasons)}"
+        "TOTAL DE TEMPORADAS CONSOLIDADAS: %s",
+        len(clean_seasons),
     )
 
     return clean_seasons
@@ -458,21 +463,21 @@ def merge_seasons(
 # COLLECT SEASONS
 # =====================================
 
-def collect_all_seasons(tournaments):
+def collect_all_seasons(
+    tournaments: list[dict[str, Any]],
+) -> tuple[
+    list[dict[str, Any]],
+    list[int],
+    list[int],
+]:
     """
-    Executa a coleta de temporadas de todos os torneios.
+    Coleta temporadas de todos os torneios informados.
 
-    O Chromium é inicializado uma única vez e sua página
-    é reutilizada durante as requisições.
+    Inicializa o Chromium uma única vez e reutiliza a mesma página.
 
-    Cada torneio é processado individualmente. Uma falha em
-    determinado torneio não impede a tentativa de coleta dos demais.
-
-    Retorna:
-    - temporadas coletadas;
-    - IDs dos torneios coletados com sucesso;
-    - IDs dos torneios cuja coleta falhou;
-    - contadores da execução.
+    Falhas individuais são contabilizadas para permitir que os
+    demais torneios sejam processados. Exceções PermissionError,
+    como HTTP 403 e 429, interrompem a coleta imediatamente.
     """
 
     all_seasons = []
@@ -483,74 +488,77 @@ def collect_all_seasons(tournaments):
     total_tournaments = len(tournaments)
 
     with sync_playwright() as playwright:
-
         browser = playwright.chromium.launch(
             headless=HEADLESS
         )
 
         try:
             context = browser.new_context()
-            page = context.new_page()
 
-            page.set_default_timeout(TIMEOUT)
+            try:
+                page = context.new_page()
+                page.set_default_timeout(TIMEOUT)
 
-            for index, tournament in enumerate(tournaments, start=1):
+                for index, tournament in enumerate(
+                    tournaments,
+                    start=1,
+                ):
+                    tournament_id = tournament["tournament_id"]
+                    tournament_name = tournament["tournament_name"]
 
-                tournament_id = tournament["tournament_id"]
-                tournament_name = tournament["tournament_name"]
-
-                logger.info("-" * 60)
-                logger.info(
-                    f"TORNEIO {index}/{total_tournaments}"
-                )
-
-                try:
-                    # Consulta a API.
-                    data = fetch_seasons(
-                        page,
-                        tournament_id,
-                        tournament_name,
+                    logger.info("-" * 60)
+                    logger.info(
+                        "TORNEIO %s/%s",
+                        index,
+                        total_tournaments,
                     )
 
-                    # Salva a resposta original do torneio.
-                    raw_file = (
-                        RAW_PATH
-                        / f"tournament_{tournament_id}_seasons_raw.json"
-                    )
+                    try:
+                        data = fetch_seasons(
+                            page,
+                            tournament_id,
+                            tournament_name,
+                        )
 
-                    save_json(data, raw_file)
+                        raw_file = (
+                            RAW_PATH
+                            / f"tournament_{tournament_id}_seasons_raw.json"
+                        )
 
-                    # Normaliza as temporadas.
-                    seasons = normalize_seasons(
-                        data,
-                        tournament_id,
-                        tournament_name,
-                    )
+                        save_json(data, raw_file)
 
-                    all_seasons.extend(seasons)
+                        seasons = normalize_seasons(
+                            data,
+                            tournament_id,
+                            tournament_name,
+                        )
 
-                    # Marca o torneio como coletado com sucesso.
-                    successful_tournament_ids.append(
-                        tournament_id
-                    )
+                        all_seasons.extend(seasons)
 
-                except PermissionError:
-                    raise
+                        successful_tournament_ids.append(
+                            tournament_id
+                        )
 
-                except Exception as error:
+                    except PermissionError:
+                        raise
 
-                    logger.error(
-                        f"COLETA FALHOU: {tournament_name} "
-                        f"(ID: {tournament_id}) — {error}"
-                    )
+                    except Exception as error:
+                        logger.error(
+                            "COLETA FALHOU: %s (ID: %s) — %s",
+                            tournament_name,
+                            tournament_id,
+                            error,
+                        )
 
-                    failed_tournament_ids.append(
-                        tournament_id
-                    )
+                        failed_tournament_ids.append(
+                            tournament_id
+                        )
 
-                # Aguarda antes de consultar o próximo torneio.
-                if index < total_tournaments:
-                    time.sleep(SLEEP_BETWEEN_REQUESTS)
+                    if index < total_tournaments:
+                        time.sleep(SLEEP_BETWEEN_REQUESTS)
+
+            finally:
+                context.close()
 
         finally:
             browser.close()
@@ -566,77 +574,78 @@ def collect_all_seasons(tournaments):
 # MAIN
 # =====================================
 
-def main():
+def main() -> None:
     """
-    Executa o processo completo de coleta de temporadas:
+    Executa o processo completo de coleta e consolidação:
 
     1. Carrega os torneios.
-    2. Carrega temporadas de execuções anteriores.
-    3. Consulta a API utilizando Playwright.
+    2. Carrega as temporadas anteriores.
+    3. Consulta as temporadas utilizando Playwright.
     4. Salva os JSONs brutos por torneio.
-    5. Normaliza as temporadas.
+    5. Normaliza os registros.
     6. Preserva dados de torneios cuja coleta falhou.
-    7. Consolida e deduplica os registros.
+    7. Consolida e remove duplicatas.
     8. Salva seasons.json.
     """
 
+    args = parse_arguments()
+    team_id = args.team_id
+
     logger.info("=" * 60)
     logger.info(
-        f"INICIANDO COLETA DE SEASONS — TEAM_ID: {TEAM_ID}"
+        "INICIANDO COLETA DE SEASONS — TEAM_ID: %s",
+        team_id,
     )
     logger.info("=" * 60)
 
-    # 1. Carrega a lista de torneios.
-    tournaments = load_tournaments()
+    tournaments = load_tournaments(team_id)
 
-    # 2. Carrega os dados consolidados anteriores.
     existing_seasons = load_existing_seasons()
 
-    # 3. Coleta as temporadas dos torneios.
     (
         collected_seasons,
         successful_tournament_ids,
         failed_tournament_ids,
     ) = collect_all_seasons(tournaments)
 
-    # 4. Consolida os dados novos com os anteriores.
     clean_seasons = merge_seasons(
         existing_seasons,
         collected_seasons,
         successful_tournament_ids,
     )
 
-    # 5. Salva o arquivo consolidado.
     save_file = SAVE_PATH / "seasons.json"
 
     save_json(clean_seasons, save_file)
 
-    # 6. Exibe o resumo da execução.
     logger.info("=" * 60)
     logger.info("COLETA DE SEASONS FINALIZADA")
-    logger.info(f"TEAM_ID: {TEAM_ID}")
+    logger.info("TEAM_ID: %s", team_id)
+    logger.info("TORNEIOS PROCESSADOS: %s", len(tournaments))
     logger.info(
-        f"TORNEIOS PROCESSADOS: {len(tournaments)}"
+        "TORNEIOS COM SUCESSO: %s",
+        len(successful_tournament_ids),
     )
     logger.info(
-        f"TORNEIOS COM SUCESSO: {len(successful_tournament_ids)}"
+        "TORNEIOS COM FALHA: %s",
+        len(failed_tournament_ids),
     )
     logger.info(
-        f"TORNEIOS COM FALHA: {len(failed_tournament_ids)}"
+        "TOTAL DE SEASONS COLETADAS: %s",
+        len(collected_seasons),
     )
     logger.info(
-        f"TOTAL SEASONS COLETADAS: {len(collected_seasons)}"
-    )
-    logger.info(
-        f"TOTAL SEASONS CONSOLIDADAS: {len(clean_seasons)}"
+        "TOTAL DE SEASONS CONSOLIDADAS: %s",
+        len(clean_seasons),
     )
 
     if failed_tournament_ids:
         logger.warning(
-            f"IDs DOS TORNEIOS COM FALHA: {failed_tournament_ids}"
+            "IDs DOS TORNEIOS COM FALHA: %s",
+            failed_tournament_ids,
         )
 
-    logger.info(f"ARQUIVO FINAL: {save_file}")
+    logger.info("ARQUIVO FINAL: %s", save_file)
     logger.info("=" * 60)
 
 
@@ -645,14 +654,12 @@ def main():
 # =====================================
 
 if __name__ == "__main__":
-
     try:
         main()
 
     except Exception as error:
-
         logger.critical(
-            f"COLETA INTERROMPIDA: {error}"
+            "COLETA INTERROMPIDA: %s",
+            error,
         )
-
         raise SystemExit(1)
