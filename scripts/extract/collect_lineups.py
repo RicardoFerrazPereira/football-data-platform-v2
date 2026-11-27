@@ -4,7 +4,6 @@
 # Coleta as escalações das partidas do SofaScore utilizando Playwright.
 #
 # Fluxo:
-#
 #   matches.parquet
 #        ↓
 #   filtro por ano
@@ -19,18 +18,16 @@
 # - escalações confirmadas com jogadores são ignoradas;
 # - escalações provisórias são consultadas novamente;
 # - arquivos sem jogadores permanecem como pendentes;
+# - respostas vazias não substituem arquivos anteriores com jogadores;
 # - arquivos JSON são gravados atomicamente.
 #
 # Uso:
-#
 #   python .\scripts\extract\collect_lineups.py 2026
 #
 # Teste limitado:
-#
 #   python .\scripts\extract\collect_lineups.py 2026 --limit 5
 #
 # Teste de uma partida específica:
-#
 #   python .\scripts\extract\collect_lineups.py 2026 --match-id 15235414
 # =============================================================================
 
@@ -42,43 +39,13 @@
 import argparse
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 from playwright.sync_api import sync_playwright
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-
-
-# =============================================================================
-# CONFIGURAÇÕES
-# =============================================================================
-
-# Endpoint utilizado para consultar as escalações.
-BASE_URL = "https://www.sofascore.com/api/v1/event"
-
-# Arquivo consolidado de partidas utilizado como entrada.
-MATCHES_PATH = Path("data/processed/matches.parquet")
-
-# Diretório onde os JSONs brutos de escalações serão armazenados.
-SAVE_PATH = Path("data/raw/lineups")
-
-# Ano utilizado quando nenhum ano é informado na linha de comando.
-DEFAULT_FILTER_YEAR = 2026
-
-# Tempo de espera entre requisições.
-SLEEP_BETWEEN_REQUESTS = 2
-
-# Número máximo de tentativas para erros que podem ser repetidos.
-MAX_RETRIES = 3
-
-# Timeout de navegação do Playwright em milissegundos.
-NAVIGATION_TIMEOUT = 30_000
-
-# Mantemos o navegador visível durante os testes.
-# Pode ser alterado para True quando quisermos executar em modo headless.
-HEADLESS = False
 
 
 # =============================================================================
@@ -91,42 +58,48 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# CONFIGURAÇÕES
+# =============================================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+BASE_URL = "https://www.sofascore.com/api/v1/event"
+
+MATCHES_PATH = (
+    PROJECT_ROOT / "data" / "processed" / "matches.parquet"
+)
+
+SAVE_PATH = (
+    PROJECT_ROOT / "data" / "raw" / "lineups"
+)
+
+DEFAULT_FILTER_YEAR = 2026
+
+HEADLESS = True
+
+SLEEP_BETWEEN_REQUESTS = 2
+MAX_RETRIES = 3
+NAVIGATION_TIMEOUT = 30_000
+
 
 # =============================================================================
 # EXCEÇÕES PERSONALIZADAS
 # =============================================================================
 
 class FatalHTTPError(Exception):
-    """
-    Representa um erro HTTP que deve interromper imediatamente a coleta.
-
-    Exemplos:
-    - HTTP 403
-    - HTTP 429
-    """
-
-    pass
+    """Erro HTTP que deve interromper imediatamente a coleta."""
 
 
 class NonRetryableHTTPError(Exception):
-    """
-    Representa um erro HTTP que não deve ser repetido.
-
-    É utilizado para erros 4xx que não sejam tratados especificamente
-    como fatais ou como HTTP 404.
-    """
-
-    pass
+    """Erro HTTP que não deve ser repetido."""
 
 
 class CollectionError(Exception):
-    """
-    Representa um erro técnico ocorrido durante a coleta.
-
-    Esses erros podem ser submetidos à política de retry.
-    """
-
-    pass
+    """Erro técnico que pode ser submetido à política de retry."""
 
 
 # =============================================================================
@@ -137,76 +110,47 @@ def parse_arguments() -> argparse.Namespace:
     """
     Lê e valida os argumentos fornecidos pela linha de comando.
 
-    Argumentos disponíveis:
-
-    year:
-        Ano das partidas que serão processadas.
-
-    --limit:
-        Limita a quantidade de partidas processadas.
-        Útil para testes controlados.
-
-    --match-id:
-        Processa exclusivamente uma partida específica.
-        Tem prioridade sobre --limit.
+    --match-id tem prioridade sobre --limit.
     """
-
-    # -------------------------------------------------------------------------
-    # Criação do parser principal.
-    # -------------------------------------------------------------------------
 
     parser = argparse.ArgumentParser(
         description="Coleta escalações das partidas do SofaScore."
     )
-
-    # -------------------------------------------------------------------------
-    # Ano das partidas.
-    # -------------------------------------------------------------------------
 
     parser.add_argument(
         "year",
         nargs="?",
         type=int,
         default=DEFAULT_FILTER_YEAR,
-        help=(
-            f"Ano das partidas a coletar. "
-            f"Padrão: {DEFAULT_FILTER_YEAR}."
-        ),
+        help=f"Ano das partidas. Padrão: {DEFAULT_FILTER_YEAR}.",
     )
-
-    # -------------------------------------------------------------------------
-    # Limite opcional para testes.
-    # -------------------------------------------------------------------------
 
     parser.add_argument(
         "--limit",
         type=int,
         default=None,
-        help=(
-            "Limita a quantidade de partidas processadas. "
-            "Utilizado principalmente para testes."
-        ),
+        help="Limita a quantidade de partidas processadas.",
     )
-
-    # -------------------------------------------------------------------------
-    # Match ID específico para testes individuais.
-    # -------------------------------------------------------------------------
 
     parser.add_argument(
         "--match-id",
         type=int,
         default=None,
-        help=(
-            "Processa somente o Match ID informado. "
-            "Tem prioridade sobre --limit."
-        ),
+        help="Processa exclusivamente uma partida específica.",
     )
 
-    # -------------------------------------------------------------------------
-    # Retorna os argumentos já convertidos para seus respectivos tipos.
-    # -------------------------------------------------------------------------
+    args = parser.parse_args()
 
-    return parser.parse_args()
+    if not 1 <= args.year <= 9999:
+        parser.error("O ano deve estar entre 1 e 9999.")
+
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit deve ser maior que zero.")
+
+    if args.match_id is not None and args.match_id <= 0:
+        parser.error("--match-id deve ser maior que zero.")
+
+    return args
 
 
 # =============================================================================
@@ -215,31 +159,21 @@ def parse_arguments() -> argparse.Namespace:
 
 def load_matches(year: int) -> pd.DataFrame:
     """
-    Carrega o arquivo de partidas e filtra pelo ano informado.
+    Carrega as partidas e filtra pelo ano informado.
 
-    Também valida os campos essenciais utilizados pelo coletor.
+    Valida os campos essenciais, remove registros inválidos,
+    elimina duplicidades e ordena cronologicamente.
     """
-
-    # -------------------------------------------------------------------------
-    # Verifica se o arquivo de entrada existe.
-    # -------------------------------------------------------------------------
 
     if not MATCHES_PATH.exists():
         raise FileNotFoundError(
-            f"Arquivo de partidas não encontrado: {MATCHES_PATH}"
+            f"Arquivo de partidas não encontrado: {MATCHES_PATH}\n"
+            "Execute primeiro a transformação das partidas."
         )
-
-    # -------------------------------------------------------------------------
-    # Carrega o Parquet.
-    # -------------------------------------------------------------------------
 
     df = pd.read_parquet(MATCHES_PATH)
 
-    logging.info("Matches carregados: %s", len(df))
-
-    # -------------------------------------------------------------------------
-    # Valida a presença das colunas necessárias.
-    # -------------------------------------------------------------------------
+    logger.info("Matches carregados: %s", len(df))
 
     required_columns = {
         "match_id",
@@ -254,62 +188,66 @@ def load_matches(year: int) -> pd.DataFrame:
             f"{sorted(missing_columns)}"
         )
 
-    # -------------------------------------------------------------------------
-    # Normaliza a coluna de data.
-    #
-    # O arquivo Parquet já possui datetime, mas a conversão com utc=True
-    # garante comportamento consistente.
-    # -------------------------------------------------------------------------
-
+    # Normaliza as datas para garantir consistência no filtro por ano.
     df["match_date"] = pd.to_datetime(
         df["match_date"],
         utc=True,
         errors="coerce",
     )
 
-    # -------------------------------------------------------------------------
-    # Remove partidas sem data.
-    # -------------------------------------------------------------------------
+    invalid_dates = df["match_date"].isna().sum()
+
+    if invalid_dates:
+        logger.warning(
+            "Partidas descartadas por data inválida: %s",
+            invalid_dates,
+        )
 
     df = df[df["match_date"].notna()].copy()
 
-    # -------------------------------------------------------------------------
     # Filtra pelo ano solicitado.
-    # -------------------------------------------------------------------------
-
     df = df[df["match_date"].dt.year == year].copy()
 
-    # -------------------------------------------------------------------------
-    # Remove Match IDs nulos.
-    # -------------------------------------------------------------------------
-
+    # Remove partidas sem identificador.
     df = df[df["match_id"].notna()].copy()
 
-    # -------------------------------------------------------------------------
-    # Normaliza o tipo do Match ID.
-    # -------------------------------------------------------------------------
+    # Normaliza os identificadores numéricos.
+    numeric_ids = pd.to_numeric(
+        df["match_id"],
+        errors="coerce",
+    )
 
-    df["match_id"] = df["match_id"].astype("int64")
+    valid_ids = (
+        numeric_ids.notna()
+        & (numeric_ids > 0)
+        & (numeric_ids % 1 == 0)
+    )
 
-    # -------------------------------------------------------------------------
-    # Remove possíveis duplicidades.
-    # -------------------------------------------------------------------------
+    invalid_ids = (~valid_ids).sum()
 
+    if invalid_ids:
+        logger.warning(
+            "Partidas descartadas por Match ID inválido: %s",
+            invalid_ids,
+        )
+
+    df = df.loc[valid_ids].copy()
+
+    df["match_id"] = numeric_ids.loc[valid_ids].astype("int64")
+
+    # Evita requisições duplicadas.
     df = df.drop_duplicates(
         subset=["match_id"],
         keep="first",
     )
 
-    # -------------------------------------------------------------------------
     # Ordena cronologicamente.
-    # -------------------------------------------------------------------------
-
     df = df.sort_values(
         by=["match_date", "match_id"],
         ascending=[True, True],
     ).reset_index(drop=True)
 
-    logging.info(
+    logger.info(
         "Matches selecionados para %s: %s",
         year,
         len(df),
@@ -324,49 +262,29 @@ def load_matches(year: int) -> pd.DataFrame:
 
 def count_players(data: dict[str, Any]) -> int:
     """
-    Conta os jogadores presentes nas escalações mandante e visitante.
+    Conta os jogadores das escalações mandante e visitante.
 
     São considerados:
     - players;
     - substitutes.
 
-    A função aceita estruturas incompletas porque o SofaScore pode retornar
-    escalações provisórias.
+    A função aceita estruturas incompletas porque o SofaScore
+    pode retornar escalações provisórias.
     """
 
-    # -------------------------------------------------------------------------
-    # Inicializa o contador.
-    # -------------------------------------------------------------------------
-
     total_players = 0
-
-    # -------------------------------------------------------------------------
-    # Percorre os dois lados da partida.
-    # -------------------------------------------------------------------------
 
     for side in ("home", "away"):
 
         team_data = data.get(side)
 
-        # ---------------------------------------------------------------------
-        # Ignora estruturas ausentes ou inválidas.
-        # ---------------------------------------------------------------------
-
         if not isinstance(team_data, dict):
             continue
-
-        # ---------------------------------------------------------------------
-        # Conta jogadores titulares.
-        # ---------------------------------------------------------------------
 
         players = team_data.get("players", [])
 
         if isinstance(players, list):
             total_players += len(players)
-
-        # ---------------------------------------------------------------------
-        # Conta reservas.
-        # ---------------------------------------------------------------------
 
         substitutes = team_data.get("substitutes", [])
 
@@ -382,32 +300,20 @@ def count_players(data: dict[str, Any]) -> int:
 
 def is_valid_lineup_json(data: Any) -> bool:
     """
-    Verifica se o conteúdo possui uma estrutura mínima válida de escalação.
+    Verifica se o conteúdo possui uma estrutura mínima válida.
 
-    A função não exige jogadores.
-
-    Isso é importante porque uma resposta válida do SofaScore pode representar
-    uma escalação ainda não disponível ou ainda não confirmada.
+    Não exige jogadores: uma resposta sem escalações pode ser
+    válida quando os dados ainda não foram disponibilizados.
     """
-
-    # -------------------------------------------------------------------------
-    # O JSON raiz precisa ser um objeto/dicionário.
-    # -------------------------------------------------------------------------
 
     if not isinstance(data, dict):
         return False
 
-    # -------------------------------------------------------------------------
     # Pelo menos um dos lados precisa existir.
-    # -------------------------------------------------------------------------
-
     if "home" not in data and "away" not in data:
         return False
 
-    # -------------------------------------------------------------------------
-    # Quando presentes, home e away devem ser objetos.
-    # -------------------------------------------------------------------------
-
+    # Quando presentes, os lados devem ser objetos.
     for side in ("home", "away"):
 
         if side in data and not isinstance(data[side], dict):
@@ -424,26 +330,17 @@ def load_existing_json(
     output_file: Path,
 ) -> tuple[bool, dict[str, Any] | None]:
     """
-    Tenta carregar um JSON de escalação existente.
+    Carrega e valida um JSON de escalação existente.
 
     Retorna:
-        (True, data)  -> arquivo existe e possui estrutura válida.
-        (False, None) -> arquivo inexistente ou inválido.
+        (True, data): arquivo existente e estruturalmente válido.
+        (False, None): arquivo inexistente ou inválido.
     """
-
-    # -------------------------------------------------------------------------
-    # Verifica se o arquivo existe.
-    # -------------------------------------------------------------------------
 
     if not output_file.exists():
         return False, None
 
-    # -------------------------------------------------------------------------
-    # Tenta ler e interpretar o JSON.
-    # -------------------------------------------------------------------------
-
     try:
-
         with output_file.open(
             "r",
             encoding="utf-8",
@@ -454,9 +351,10 @@ def load_existing_json(
     except (
         OSError,
         json.JSONDecodeError,
+        UnicodeDecodeError,
     ) as exc:
 
-        logging.warning(
+        logger.warning(
             "Arquivo JSON inválido: %s | Erro: %s",
             output_file,
             exc,
@@ -464,13 +362,9 @@ def load_existing_json(
 
         return False, None
 
-    # -------------------------------------------------------------------------
-    # Valida a estrutura mínima.
-    # -------------------------------------------------------------------------
-
     if not is_valid_lineup_json(data):
 
-        logging.warning(
+        logger.warning(
             "Arquivo JSON com estrutura inválida: %s",
             output_file,
         )
@@ -489,137 +383,83 @@ def fetch_lineup(
     match_id: int,
 ) -> dict[str, Any] | None:
     """
-    Consulta a escalação de uma partida.
+    Consulta o endpoint de escalações de uma partida.
 
     Retorna:
-        dict -> resposta JSON válida.
-        None -> HTTP 404, quando a escalação não existe.
+        dict: resposta JSON válida.
+        None: HTTP 404.
 
     Levanta:
-        FatalHTTPError para HTTP 403/429.
-        NonRetryableHTTPError para outros 4xx.
-        CollectionError para problemas técnicos.
+        FatalHTTPError: HTTP 403 ou 429.
+        NonRetryableHTTPError: outros erros HTTP 4xx.
+        CollectionError: falhas técnicas e erros HTTP 5xx.
     """
-
-    # -------------------------------------------------------------------------
-    # Monta a URL específica da partida.
-    # -------------------------------------------------------------------------
 
     url = f"{BASE_URL}/{match_id}/lineups"
 
     try:
-
-        # ---------------------------------------------------------------------
-        # Navega até o endpoint utilizando o navegador.
-        # ---------------------------------------------------------------------
-
         response = page.goto(
             url,
             wait_until="domcontentloaded",
             timeout=NAVIGATION_TIMEOUT,
         )
 
-    except PlaywrightTimeoutError as exc:
-
-        raise CollectionError(
-            f"Timeout ao consultar Match ID {match_id}"
-        ) from exc
-
     except Exception as exc:
-
         raise CollectionError(
             f"Erro de navegação no Match ID {match_id}: {exc}"
         ) from exc
 
-    # -------------------------------------------------------------------------
-    # Garante que houve resposta HTTP.
-    # -------------------------------------------------------------------------
-
     if response is None:
         raise CollectionError(
-            f"Nenhuma resposta HTTP para Match ID {match_id}"
+            f"Nenhuma resposta HTTP para Match ID {match_id}."
         )
 
     status = response.status
 
-    # -------------------------------------------------------------------------
     # HTTP 200: processa o JSON.
-    # -------------------------------------------------------------------------
-
     if status == 200:
 
         try:
-
             data = response.json()
 
         except Exception as exc:
-
             raise CollectionError(
                 f"Resposta não pôde ser convertida para JSON "
-                f"(Match ID {match_id})"
+                f"(Match ID {match_id})."
             ) from exc
 
-        # ---------------------------------------------------------------------
-        # Valida a estrutura mínima da resposta.
-        # ---------------------------------------------------------------------
-
         if not is_valid_lineup_json(data):
-
             raise CollectionError(
-                f"JSON de escalação inválido "
-                f"(Match ID {match_id})"
+                f"JSON de escalação inválido (Match ID {match_id})."
             )
 
         return data
 
-    # -------------------------------------------------------------------------
     # HTTP 404: escalação não encontrada.
-    # -------------------------------------------------------------------------
-
     if status == 404:
-
         return None
 
-    # -------------------------------------------------------------------------
-    # HTTP 403/429: erro fatal.
-    #
-    # Não continuamos tentando porque isso pode representar bloqueio,
-    # limitação ou restrição de acesso.
-    # -------------------------------------------------------------------------
-
+    # HTTP 403/429: interrompe a coleta.
     if status in (403, 429):
-
         raise FatalHTTPError(
-            f"HTTP {status} para Match ID {match_id}"
+            f"HTTP {status} para Match ID {match_id}."
         )
 
-    # -------------------------------------------------------------------------
     # Outros erros 4xx não são repetidos.
-    # -------------------------------------------------------------------------
-
     if 400 <= status < 500:
-
         raise NonRetryableHTTPError(
-            f"HTTP {status} para Match ID {match_id}"
+            f"HTTP {status} para Match ID {match_id}."
         )
 
-    # -------------------------------------------------------------------------
     # Erros 5xx podem ser temporários.
-    # -------------------------------------------------------------------------
-
     if 500 <= status < 600:
-
         raise CollectionError(
-            f"HTTP {status} para Match ID {match_id}"
+            f"HTTP {status} para Match ID {match_id}."
         )
-
-    # -------------------------------------------------------------------------
-    # Qualquer outro status inesperado também será tratado como erro técnico.
-    # -------------------------------------------------------------------------
 
     raise CollectionError(
         f"Status HTTP inesperado {status} "
-        f"para Match ID {match_id}"
+        f"para Match ID {match_id}."
     )
 
 
@@ -632,61 +472,35 @@ def fetch_with_retry(
     match_id: int,
 ) -> tuple[str, dict[str, Any] | None]:
     """
-    Executa a consulta da escalação aplicando política de retry.
+    Executa a consulta aplicando a política de retry.
 
     Retorna:
-
-        ("ok", data)
-            Consulta realizada com sucesso.
-
-        ("not_found", None)
-            HTTP 404.
-
-        ("error", None)
-            Erro não recuperável para aquela partida.
+        ("ok", data): consulta realizada com sucesso.
+        ("not_found", None): HTTP 404.
+        ("error", None): falha não recuperável para a partida.
 
     Erros 403/429 são propagados para interromper a execução.
     """
 
-    # -------------------------------------------------------------------------
-    # Executa até MAX_RETRIES tentativas.
-    # -------------------------------------------------------------------------
-
     for attempt in range(1, MAX_RETRIES + 1):
 
         try:
-
             data = fetch_lineup(
                 page,
                 match_id,
             )
 
-            # -----------------------------------------------------------------
-            # HTTP 404.
-            # -----------------------------------------------------------------
-
             if data is None:
                 return "not_found", None
-
-            # -----------------------------------------------------------------
-            # Sucesso.
-            # -----------------------------------------------------------------
 
             return "ok", data
 
         except FatalHTTPError:
-            # -----------------------------------------------------------------
-            # Erros fatais não devem ser ocultados nem repetidos.
-            # -----------------------------------------------------------------
-
             raise
 
         except NonRetryableHTTPError as exc:
-            # -----------------------------------------------------------------
-            # Erros 4xx não repetíveis.
-            # -----------------------------------------------------------------
 
-            logging.error(
+            logger.error(
                 "Erro não recuperável | Match ID: %s | %s",
                 match_id,
                 exc,
@@ -696,7 +510,7 @@ def fetch_with_retry(
 
         except CollectionError as exc:
 
-            logging.warning(
+            logger.warning(
                 "Tentativa %s/%s falhou | Match ID: %s | %s",
                 attempt,
                 MAX_RETRIES,
@@ -704,15 +518,11 @@ def fetch_with_retry(
                 exc,
             )
 
-            # -----------------------------------------------------------------
-            # Se ainda houver tentativas, aguarda antes de repetir.
-            # -----------------------------------------------------------------
-
             if attempt < MAX_RETRIES:
 
-                wait_seconds = attempt
+                wait_seconds = 2 ** (attempt - 1)
 
-                logging.info(
+                logger.info(
                     "Aguardando %s segundo(s) antes da nova tentativa...",
                     wait_seconds,
                 )
@@ -721,7 +531,7 @@ def fetch_with_retry(
 
             else:
 
-                logging.error(
+                logger.error(
                     "Todas as tentativas falharam | Match ID: %s",
                     match_id,
                 )
@@ -738,35 +548,22 @@ def save_json_atomic(
     output_file: Path,
 ) -> None:
     """
-    Salva o JSON utilizando arquivo temporário e substituição atômica.
+    Salva o JSON em arquivo temporário e depois substitui o definitivo.
 
-    Isso evita deixar um arquivo principal parcialmente gravado caso o
-    processo seja interrompido durante a escrita.
+    O arquivo temporário é removido caso ocorra uma falha durante
+    a gravação ou substituição.
     """
-
-    # -------------------------------------------------------------------------
-    # Garante que o diretório exista.
-    # -------------------------------------------------------------------------
 
     output_file.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    # -------------------------------------------------------------------------
-    # Define o arquivo temporário.
-    # -------------------------------------------------------------------------
-
     temp_file = output_file.with_suffix(
         output_file.suffix + ".tmp"
     )
 
     try:
-
-        # ---------------------------------------------------------------------
-        # Grava o JSON temporário.
-        # ---------------------------------------------------------------------
-
         with temp_file.open(
             "w",
             encoding="utf-8",
@@ -779,22 +576,14 @@ def save_json_atomic(
                 indent=2,
             )
 
-        # ---------------------------------------------------------------------
-        # Substitui o arquivo final pelo temporário.
-        # ---------------------------------------------------------------------
+        os.replace(
+            temp_file,
+            output_file,
+        )
 
-        temp_file.replace(output_file)
-
-    except Exception:
-
-        # ---------------------------------------------------------------------
-        # Remove o temporário caso algo tenha dado errado.
-        # ---------------------------------------------------------------------
-
+    finally:
         if temp_file.exists():
             temp_file.unlink()
-
-        raise
 
 
 # =============================================================================
@@ -809,43 +598,23 @@ def process_match(
     Processa uma única partida.
 
     Regras:
+    1. Escalação confirmada com jogadores: ignora.
+    2. Escalação provisória: consulta novamente.
+    3. Escalação existente sem jogadores: consulta novamente.
+    4. Arquivo inexistente ou inválido: realiza nova coleta.
+    5. Resposta sem jogadores: mantém como pendente.
+    6. Resposta vazia não substitui arquivo anterior com jogadores.
 
-    1. Escalação confirmada + jogadores:
-       ignora a partida.
-
-    2. Escalação existente, mas não confirmada:
-       realiza nova coleta.
-
-    3. Escalação existente sem jogadores:
-       realiza nova coleta.
-
-    4. Arquivo inexistente:
-       realiza nova coleta.
-
-    5. Resposta sem jogadores:
-       mantém como pendente.
-
-    Retorna uma categoria utilizada pelos contadores do processo principal.
+    Retorna uma categoria utilizada pelos contadores.
     """
 
-    # -------------------------------------------------------------------------
-    # Define o caminho do JSON da partida.
-    # -------------------------------------------------------------------------
-
     output_file = SAVE_PATH / f"{match_id}.json"
-
-    # -------------------------------------------------------------------------
-    # Tenta carregar o arquivo existente.
-    # -------------------------------------------------------------------------
 
     file_exists, existing_data = load_existing_json(
         output_file
     )
 
-    # -------------------------------------------------------------------------
-    # Se existe um JSON válido, verifica o estado atual da escalação.
-    # -------------------------------------------------------------------------
-
+    # Verifica se já existe uma escalação confirmada com jogadores.
     if file_exists and existing_data is not None:
 
         player_count = count_players(existing_data)
@@ -855,14 +624,9 @@ def process_match(
             False,
         )
 
-        # ---------------------------------------------------------------------
-        # Escalação confirmada e com jogadores:
-        # não precisamos consultar novamente.
-        # ---------------------------------------------------------------------
+        if confirmed is True and player_count > 0:
 
-        if confirmed and player_count > 0:
-
-            logging.info(
+            logger.info(
                 "Escalação confirmada existente — pulando | "
                 "Jogadores: %s",
                 player_count,
@@ -870,11 +634,7 @@ def process_match(
 
             return "skipped"
 
-        # ---------------------------------------------------------------------
-        # Escalação existente, mas provisória ou sem jogadores.
-        # ---------------------------------------------------------------------
-
-        logging.info(
+        logger.info(
             "Escalação provisória existente — refazendo coleta | "
             "Jogadores atuais: %s",
             player_count,
@@ -882,72 +642,41 @@ def process_match(
 
     else:
 
-        # ---------------------------------------------------------------------
-        # Não existe arquivo válido.
-        # ---------------------------------------------------------------------
-
-        logging.info(
+        logger.info(
             "Escalação inexistente ou inválida — realizando nova coleta."
         )
 
-    # -------------------------------------------------------------------------
     # Consulta a escalação atualizada.
-    # -------------------------------------------------------------------------
-
     status, data = fetch_with_retry(
         page,
         match_id,
     )
 
-    # -------------------------------------------------------------------------
-    # HTTP 404.
-    # -------------------------------------------------------------------------
-
     if status == "not_found":
 
-        logging.warning(
+        logger.warning(
             "Escalação não encontrada (HTTP 404)."
         )
 
         return "not_found"
 
-    # -------------------------------------------------------------------------
-    # Falha técnica.
-    # -------------------------------------------------------------------------
-
     if status == "error" or data is None:
 
-        logging.error(
+        logger.error(
             "Falha técnica na coleta."
         )
 
         return "failed"
 
-    # -------------------------------------------------------------------------
-    # Conta os jogadores retornados.
-    # -------------------------------------------------------------------------
-
     player_count = count_players(data)
-
-    # -------------------------------------------------------------------------
-    # Verifica se a resposta está confirmada.
-    # -------------------------------------------------------------------------
 
     confirmed = data.get(
         "confirmed",
         False,
     )
 
-    # -------------------------------------------------------------------------
-    # Se não houver jogadores, mantemos a resposta como pendente.
-    # -------------------------------------------------------------------------
-
+    # Resposta sem jogadores: não substitui dados anteriores úteis.
     if player_count == 0:
-
-        # ---------------------------------------------------------------------
-        # Se já existia um arquivo válido com jogadores, preservamos o
-        # conteúdo anterior para evitar substituí-lo por uma resposta vazia.
-        # ---------------------------------------------------------------------
 
         if file_exists and existing_data is not None:
 
@@ -957,7 +686,7 @@ def process_match(
 
             if existing_player_count > 0:
 
-                logging.warning(
+                logger.warning(
                     "Nova resposta sem jogadores. "
                     "Arquivo anterior preservado | "
                     "Jogadores anteriores: %s",
@@ -966,38 +695,26 @@ def process_match(
 
                 return "pending"
 
-        # ---------------------------------------------------------------------
-        # Não havia dados anteriores úteis.
-        # Salva a resposta como pendente.
-        # ---------------------------------------------------------------------
-
         save_json_atomic(
             data,
             output_file,
         )
 
-        logging.warning(
+        logger.warning(
             "Escalação salva como pendente — sem jogadores."
         )
 
         return "pending"
 
-    # -------------------------------------------------------------------------
-    # Há jogadores. Salva a resposta.
-    # -------------------------------------------------------------------------
-
+    # Há jogadores: salva a resposta.
     save_json_atomic(
         data,
         output_file,
     )
 
-    # -------------------------------------------------------------------------
-    # Diferencia nova coleta de atualização.
-    # -------------------------------------------------------------------------
-
     if file_exists:
 
-        logging.info(
+        logger.info(
             "Escalação atualizada | Jogadores: %s | Confirmada: %s",
             player_count,
             confirmed,
@@ -1005,7 +722,7 @@ def process_match(
 
         return "updated"
 
-    logging.info(
+    logger.info(
         "Nova escalação coletada | Jogadores: %s | Confirmada: %s",
         player_count,
         confirmed,
@@ -1019,99 +736,39 @@ def process_match(
 # =============================================================================
 
 def main() -> None:
-    """
-    Executa o processo completo de coleta de escalações.
-    """
-
-    # -------------------------------------------------------------------------
-    # Lê os argumentos da linha de comando.
-    # -------------------------------------------------------------------------
+    """Executa o processo completo de coleta de escalações."""
 
     args = parse_arguments()
 
-    # -------------------------------------------------------------------------
-    # Garante que o diretório de saída exista.
-    # -------------------------------------------------------------------------
+    logger.info("=" * 60)
+    logger.info("COLETA DE ESCALAÇÕES")
+    logger.info("=" * 60)
 
-    SAVE_PATH.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    logger.info("Ano selecionado: %s", args.year)
+    logger.info("Diretório de saída: %s", SAVE_PATH)
 
-    # -------------------------------------------------------------------------
-    # Cabeçalho da execução.
-    # -------------------------------------------------------------------------
-
-    logging.info("=" * 60)
-    logging.info("COLETA DE ESCALAÇÕES")
-    logging.info("=" * 60)
-
-    logging.info(
-        "Ano selecionado: %s",
-        args.year,
-    )
-
-    logging.info(
-        "Diretório de saída: %s",
-        SAVE_PATH,
-    )
-
-    # -------------------------------------------------------------------------
     # Carrega as partidas do ano solicitado.
-    # -------------------------------------------------------------------------
+    matches = load_matches(args.year)
 
-    matches = load_matches(
-        args.year
-    )
-
-    # -------------------------------------------------------------------------
-    # Seleção especial por Match ID.
-    #
     # --match-id tem prioridade sobre --limit.
-    # -------------------------------------------------------------------------
-
     if args.match_id is not None:
 
         matches = matches[
             matches["match_id"] == args.match_id
         ].copy()
 
-        # ---------------------------------------------------------------------
-        # Se o Match ID não pertence ao ano selecionado, interrompe.
-        # ---------------------------------------------------------------------
-
         if matches.empty:
-
             raise ValueError(
                 f"Match ID {args.match_id} não encontrado "
                 f"entre as partidas de {args.year}."
             )
 
-        logging.info(
-            "Modo de teste: match-id=%s | "
-            "Partida selecionada: 1",
+        logger.info(
+            "Modo de teste: match-id=%s | Partidas selecionadas: 1",
             args.match_id,
         )
 
-    # -------------------------------------------------------------------------
-    # Caso não tenha sido informado Match ID, verifica --limit.
-    # -------------------------------------------------------------------------
-
     elif args.limit is not None:
-
-        # ---------------------------------------------------------------------
-        # Valida o limite.
-        # ---------------------------------------------------------------------
-
-        if args.limit <= 0:
-
-            raise ValueError(
-                "--limit deve ser maior que zero."
-            )
-
-        # ---------------------------------------------------------------------
-        # Seleciona somente as primeiras partidas.
-        # ---------------------------------------------------------------------
 
         available_matches = len(matches)
 
@@ -1119,30 +776,29 @@ def main() -> None:
             args.limit
         ).copy()
 
-        logging.info(
+        logger.info(
             "Modo de teste: limit=%s | "
             "Partidas disponíveis=%s | "
-            "Partidas processadas=%s",
+            "Partidas selecionadas=%s",
             args.limit,
             available_matches,
             len(matches),
         )
 
-    # -------------------------------------------------------------------------
-    # Execução normal.
-    # -------------------------------------------------------------------------
-
     else:
 
-        logging.info(
+        logger.info(
             "Modo normal | Partidas a processar: %s",
             len(matches),
         )
 
-    # -------------------------------------------------------------------------
-    # Inicializa os contadores.
-    # -------------------------------------------------------------------------
+    if matches.empty:
+        logger.warning(
+            "Nenhuma partida selecionada para processamento."
+        )
+        return
 
+    # Inicializa os contadores.
     counters = {
         "new": 0,
         "updated": 0,
@@ -1152,201 +808,110 @@ def main() -> None:
         "failed": 0,
     }
 
-    # -------------------------------------------------------------------------
-    # Inicializa Playwright.
-    # -------------------------------------------------------------------------
+    # Garante que o diretório de saída exista.
+    SAVE_PATH.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
+    # Inicializa Playwright e administra os recursos do navegador.
     with sync_playwright() as playwright:
 
-        browser = None
-        context = None
-        page = None
+        browser = playwright.chromium.launch(
+            headless=HEADLESS
+        )
 
         try:
-
-            # -----------------------------------------------------------------
-            # Abre o Chromium.
-            # -----------------------------------------------------------------
-
-            browser = playwright.chromium.launch(
-                headless=HEADLESS
-            )
-
-            # -----------------------------------------------------------------
-            # Cria contexto do navegador.
-            # -----------------------------------------------------------------
-
             context = browser.new_context(
                 locale="pt-BR"
             )
 
-            # -----------------------------------------------------------------
-            # Cria página para as requisições.
-            # -----------------------------------------------------------------
+            try:
+                page = context.new_page()
 
-            page = context.new_page()
-
-            # -----------------------------------------------------------------
-            # Define timeout padrão.
-            # -----------------------------------------------------------------
-
-            page.set_default_timeout(
-                NAVIGATION_TIMEOUT
-            )
-
-            # -----------------------------------------------------------------
-            # Percorre as partidas selecionadas.
-            # -----------------------------------------------------------------
-
-            total_matches = len(matches)
-
-            for index, row in matches.iterrows():
-
-                match_id = int(
-                    row["match_id"]
+                page.set_default_navigation_timeout(
+                    NAVIGATION_TIMEOUT
                 )
 
-                logging.info(
-                    "[%s/%s] Match ID: %s",
-                    index + 1,
-                    total_matches,
-                    match_id,
-                )
+                total_matches = len(matches)
 
-                try:
+                # enumerate garante uma posição sequencial correta,
+                # mesmo quando o DataFrame foi filtrado por Match ID.
+                for position, row in enumerate(
+                    matches.itertuples(index=False),
+                    start=1,
+                ):
 
-                    # ---------------------------------------------------------
-                    # Processa a partida.
-                    # ---------------------------------------------------------
+                    match_id = int(row.match_id)
 
-                    result = process_match(
-                        page,
+                    logger.info(
+                        "[%s/%s] Match ID: %s",
+                        position,
+                        total_matches,
                         match_id,
                     )
 
-                    # ---------------------------------------------------------
-                    # Atualiza o contador correspondente.
-                    # ---------------------------------------------------------
+                    try:
+                        result = process_match(
+                            page,
+                            match_id,
+                        )
 
-                    counters[result] += 1
+                        counters[result] += 1
 
-                except FatalHTTPError:
+                    except FatalHTTPError:
 
-                    # ---------------------------------------------------------
-                    # Erros fatais interrompem imediatamente a execução.
-                    # ---------------------------------------------------------
+                        logger.critical(
+                            "Erro fatal encontrado. Coleta interrompida."
+                        )
 
-                    logging.critical(
-                        "Erro fatal encontrado. "
-                        "Coleta interrompida."
-                    )
+                        raise
 
-                    raise
+                    except Exception:
 
-                except Exception as exc:
+                        logger.exception(
+                            "Erro inesperado no Match ID %s.",
+                            match_id,
+                        )
 
-                    # ---------------------------------------------------------
-                    # Erros inesperados são registrados como falhas técnicas.
-                    # ---------------------------------------------------------
+                        counters["failed"] += 1
 
-                    logging.exception(
-                        "Erro inesperado no Match ID %s: %s",
-                        match_id,
-                        exc,
-                    )
+                    # Aguarda entre partidas, exceto após a última.
+                    if position < total_matches:
+                        time.sleep(SLEEP_BETWEEN_REQUESTS)
 
-                    counters["failed"] += 1
-
-                # -------------------------------------------------------------
-                # Aguarda entre requisições.
-                #
-                # Não é necessário aguardar após a última partida.
-                # -------------------------------------------------------------
-
-                if index < total_matches - 1:
-
-                    page.wait_for_timeout(
-                        SLEEP_BETWEEN_REQUESTS * 1000
-                    )
-
-        finally:
-
-            # -----------------------------------------------------------------
-            # Fecha a página.
-            # -----------------------------------------------------------------
-
-            if page is not None:
-                page.close()
-
-            # -----------------------------------------------------------------
-            # Fecha o contexto.
-            # -----------------------------------------------------------------
-
-            if context is not None:
+            finally:
                 context.close()
 
-            # -----------------------------------------------------------------
-            # Fecha o navegador.
-            # -----------------------------------------------------------------
+        finally:
+            browser.close()
 
-            if browser is not None:
-                browser.close()
-
-    # -------------------------------------------------------------------------
     # Relatório final.
-    # -------------------------------------------------------------------------
+    logger.info("")
+    logger.info("=" * 60)
+    logger.info("COLETA DE ESCALAÇÕES FINALIZADA")
+    logger.info("=" * 60)
 
-    logging.info("")
-    logging.info("=" * 60)
-    logging.info("COLETA DE ESCALAÇÕES FINALIZADA")
-    logging.info("=" * 60)
-
-    logging.info(
-        "Ano: %s",
-        args.year,
-    )
-
-    logging.info(
-        "Partidas processadas: %s",
-        len(matches),
-    )
-
-    logging.info(
-        "Novas coletas: %s",
-        counters["new"],
-    )
-
-    logging.info(
-        "Atualizadas: %s",
-        counters["updated"],
-    )
-
-    logging.info(
+    logger.info("Ano: %s", args.year)
+    logger.info("Partidas processadas: %s", len(matches))
+    logger.info("Novas coletas: %s", counters["new"])
+    logger.info("Atualizadas: %s", counters["updated"])
+    logger.info(
         "Ignoradas (escalação confirmada): %s",
         counters["skipped"],
     )
-
-    logging.info(
+    logger.info(
         "Pendentes sem jogadores: %s",
         counters["pending"],
     )
-
-    logging.info(
+    logger.info(
         "Não encontradas (HTTP 404): %s",
         counters["not_found"],
     )
+    logger.info("Falhas técnicas: %s", counters["failed"])
+    logger.info("Diretório: %s", SAVE_PATH)
 
-    logging.info(
-        "Falhas técnicas: %s",
-        counters["failed"],
-    )
-
-    logging.info(
-        "Diretório: %s",
-        SAVE_PATH,
-    )
-
-    logging.info("=" * 60)
+    logger.info("=" * 60)
 
 
 # =============================================================================
