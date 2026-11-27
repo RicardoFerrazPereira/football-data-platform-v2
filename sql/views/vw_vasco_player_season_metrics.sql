@@ -1,4 +1,4 @@
-CREATE OR REPLACE VIEW vw_vasco_player_season_metrics AS
+CREATE OR REPLACE VIEW main.vw_vasco_player_season_metrics AS
 
 WITH position_totals AS (
 
@@ -10,7 +10,7 @@ WITH position_totals AS (
         position,
         SUM(COALESCE(minutes_played, 0)) AS position_minutes
 
-    FROM vw_vasco_player_match_statistics
+    FROM main.vw_vasco_player_match_statistics
 
     WHERE position IS NOT NULL
 
@@ -314,7 +314,7 @@ aggregated_base AS (
         SUM(COALESCE(penalty_saves, 0))
             AS penalty_saves
 
-    FROM vw_vasco_player_match_statistics
+    FROM main.vw_vasco_player_match_statistics
 
     GROUP BY
         player_id,

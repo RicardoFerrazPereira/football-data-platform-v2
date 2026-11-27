@@ -1,6 +1,6 @@
 -- CRIAR A VIEW -> vw_vasco_team_statistics
 CREATE OR REPLACE
-VIEW vw_vasco_team_statistics AS
+VIEW main.vw_vasco_team_statistics AS
 WITH vasco_matches AS (
 SELECT
 	match_id,
@@ -26,7 +26,7 @@ SELECT
 		WHEN away_team_id = 1974 THEN 'away'
 	END AS vasco_side
 FROM
-	matches
+	main.matches
 WHERE
 	home_team_id = 1974
 	OR away_team_id = 1974
@@ -446,7 +446,7 @@ SELECT
             END
         ) AS opponent_dispossessed
 FROM
-	statistics s
+	main.statistics s
 INNER JOIN vasco_matches vm
         ON
 	s.match_id = vm.match_id

@@ -37,7 +37,7 @@ SELECT
             THEN ps.value_numeric
         END
     ) AS rating
-FROM player_statistics AS ps
+FROM main.player_statistics AS ps
 WHERE ps.match_id = 16253383
   AND ps.team_id = 1974
 GROUP BY
@@ -52,15 +52,15 @@ SELECT
     player_id,
     player_name,
     statistic_name,
-    value_numeric,
-FROM player_statistics
+    value_numeric
+FROM main.player_statistics
 WHERE match_id = 16253383
   AND team_id = 1974
 LIMIT 50;
 
 SELECT
     SUM(value_numeric) AS total_goals
-FROM player_statistics
+FROM main.player_statistics
 WHERE match_id = 16253383
   AND team_id = 1974
   AND statistic_name = 'goals';
@@ -70,7 +70,7 @@ WHERE match_id = 16253383
 SELECT
 	*
 FROM
-	matches
+	main.matches
 WHERE
 	EXTRACT(YEAR FROM match_date) = 2026
 	AND (
@@ -97,7 +97,7 @@ SELECT
 		ELSE home_score
 	END AS opponent_goals
 FROM
-	matches
+	main.matches
 WHERE
 	EXTRACT(YEAR FROM match_date) = 2026
 	AND 1974 IN (home_team_id, away_team_id)
@@ -140,14 +140,14 @@ SELECT
 	ROUND(
         (
             (vitorias * 3.0 + empates)
-            / (jogos * 3)
+            / NULLIF(jogos * 3, 0)
         ) * 100,
         2
     ) AS aproveitamento_percentual
 FROM
 	retrospecto;
 
-SELECT * FROM matches where match_id = 15512219;
+SELECT * FROM main.matches where match_id = 15512219;
 
 SELECT
     match_id,
@@ -158,7 +158,7 @@ SELECT
     away_score,
     away_team_name,
     status
-FROM matches
+FROM main.matches
 WHERE
     EXTRACT(YEAR FROM match_date) = 2026
     AND 1974 IN (home_team_id, away_team_id)
@@ -169,7 +169,7 @@ ORDER BY match_date;
 
 SELECT
     *
-FROM vw_vasco_matches
+FROM main.vw_vasco_matches
 LIMIT 10;
 
 SELECT
@@ -183,21 +183,21 @@ SELECT
     result_normal_time,
     decided_on_penalties,
     result_final
-FROM vw_vasco_matches
+FROM main.vw_vasco_matches
 WHERE opponent_team_name ILIKE '%Volta Redonda%';
 
-select count(*) from vw_vasco_matches where result_normal_time = 'WIN' and EXTRACT(
+select count(*) from main.vw_vasco_matches where result_normal_time = 'WIN' and EXTRACT(
         YEAR FROM match_date
     ) = 2026;
 
-select * from vw_vasco_matches where result_normal_time = 'DRAW' and EXTRACT(
+select * from main.vw_vasco_matches where result_normal_time = 'DRAW' and EXTRACT(
         YEAR FROM match_date
     ) = 2026 --and tournament_name like '%Brasileirão Betano%';
 	order by tournament_name;
 
-select * from vw_vasco_matches where EXTRACT(
+select * from main.vw_vasco_matches where EXTRACT(
         YEAR FROM match_date
-    ) = 2026
+    ) = 2026;
 
 -- RETROSPECTO COMPLETO DO VASCO EM 2026
 
@@ -227,6 +227,6 @@ SELECT
     SUM(vasco_score) AS goals_for,
     SUM(opponent_score) AS goals_against,
     SUM(vasco_score) - SUM(opponent_score) AS goal_difference
-FROM vw_vasco_matches
+FROM main.vw_vasco_matches
 WHERE
     EXTRACT(YEAR FROM match_date) = 2026 and status = 'finished';
