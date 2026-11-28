@@ -49,7 +49,7 @@ def load_matches() -> list:
     if not MATCHES_PATH.exists():
         raise FileNotFoundError(
             f"Arquivo não encontrado: {MATCHES_PATH}\n"
-            "Execute primeiro: python collect_matches.py"
+            "Execute primeiro: python scripts/extract/collect_matches.py"
         )
 
     logger.info(f"Lendo arquivo: {MATCHES_PATH}")
@@ -95,7 +95,7 @@ def create_dataframe(matches: list) -> pd.DataFrame:
     df = pd.DataFrame(matches)
 
     logger.info(
-        f"Total de linhas antes da deduplicação: {len(df)}"
+        f"Total de linhas antes da validação: {len(df)}"
     )
 
     missing_columns = REQUIRED_COLUMNS - set(df.columns)
@@ -110,22 +110,26 @@ def create_dataframe(matches: list) -> pd.DataFrame:
 
 
 # =====================================
-# VALIDATE MATCH IDs
+# VALIDATE IDS
 # =====================================
 
-def validate_match_ids(df: pd.DataFrame) -> pd.DataFrame:
+def validate_integer_ids(
+    df: pd.DataFrame,
+    column: str,
+) -> pd.DataFrame:
+    """
+    Valida IDs numéricos, inteiros, positivos e não nulos.
+    Converte a coluna para int64 após a validação.
+    """
 
-    missing_ids = df["match_id"].isna().sum()
-
-    if missing_ids:
+    if df[column].isna().any():
         raise ValueError(
-            f"Foram encontradas {missing_ids} partidas sem match_id. "
-            "A transformação foi interrompida."
+            f"Foram encontrados {df[column].isna().sum()} "
+            f"valores nulos em {column}."
         )
 
-    # IDs de partidas devem ser numéricos e inteiros.
     numeric_ids = pd.to_numeric(
-        df["match_id"],
+        df[column],
         errors="coerce",
     )
 
@@ -133,17 +137,54 @@ def validate_match_ids(df: pd.DataFrame) -> pd.DataFrame:
 
     if invalid_ids.any():
         raise ValueError(
-            f"Foram encontrados {invalid_ids.sum()} match_id inválidos."
+            f"Foram encontrados {invalid_ids.sum()} "
+            f"valores inválidos em {column}."
         )
 
     non_integer_ids = numeric_ids % 1 != 0
 
     if non_integer_ids.any():
         raise ValueError(
-            "Foram encontrados match_id que não são números inteiros."
+            f"Foram encontrados valores não inteiros em {column}."
         )
 
-    df["match_id"] = numeric_ids.astype("int64")
+    non_positive_ids = numeric_ids <= 0
+
+    if non_positive_ids.any():
+        raise ValueError(
+            f"Foram encontrados IDs menores ou iguais a zero em {column}."
+        )
+
+    df[column] = numeric_ids.astype("int64")
+
+    return df
+
+
+def validate_match_ids(df: pd.DataFrame) -> pd.DataFrame:
+
+    df = validate_integer_ids(df, "match_id")
+
+    logger.info("IDs das partidas validados.")
+
+    return df
+
+
+def validate_team_ids(df: pd.DataFrame) -> pd.DataFrame:
+
+    df = validate_integer_ids(df, "home_team_id")
+    df = validate_integer_ids(df, "away_team_id")
+
+    same_team = (
+        df["home_team_id"] == df["away_team_id"]
+    )
+
+    if same_team.any():
+        raise ValueError(
+            f"Foram encontradas {same_team.sum()} partidas "
+            "com o mesmo time como mandante e visitante."
+        )
+
+    logger.info("IDs dos times validados.")
 
     return df
 
@@ -154,18 +195,40 @@ def validate_match_ids(df: pd.DataFrame) -> pd.DataFrame:
 
 def remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
 
-    duplicates = df["match_id"].duplicated().sum()
+    duplicated_rows = df[
+        df["match_id"].duplicated(keep=False)
+    ]
 
-    if duplicates:
-        logger.warning(
-            f"Partidas duplicadas encontradas: {duplicates}"
+    if duplicated_rows.empty:
+        logger.info("Nenhuma partida duplicada encontrada.")
+        return df
+
+    # Verifica se registros com o mesmo ID possuem informações diferentes.
+    conflicting_ids = []
+
+    for match_id, group in duplicated_rows.groupby("match_id"):
+
+        if len(group.drop_duplicates()) > 1:
+            conflicting_ids.append(match_id)
+
+    if conflicting_ids:
+        raise ValueError(
+            "Foram encontrados match_id duplicados com "
+            "conteúdo conflitante. A transformação foi interrompida. "
+            f"Exemplos: {conflicting_ids[:10]}"
         )
 
-    # Mantém o primeiro registro, preservando o comportamento anterior.
+    # Remove somente duplicatas integralmente idênticas.
+    duplicated_count = df["match_id"].duplicated().sum()
+
     df = df.drop_duplicates(
         subset=["match_id"],
         keep="first",
     ).copy()
+
+    logger.warning(
+        f"Duplicatas idênticas removidas: {duplicated_count}"
+    )
 
     logger.info(
         f"Total de linhas após deduplicação: {len(df)}"
@@ -189,16 +252,19 @@ def convert_dates(df: pd.DataFrame) -> pd.DataFrame:
     invalid_dates = df["match_date"].isna().sum()
 
     if invalid_dates:
-        logger.warning(
-            f"Partidas com datas inválidas ou ausentes: {invalid_dates}"
+        raise ValueError(
+            f"Foram encontradas {invalid_dates} partidas "
+            "com datas inválidas ou ausentes."
         )
 
-    # Remove timezone para compatibilidade com o Parquet
-    # e preserva a data/hora no padrão UTC.
+    # Remove timezone para compatibilidade com o Parquet,
+    # preservando a interpretação da data/hora em UTC.
     df["match_date"] = (
         df["match_date"]
         .dt.tz_localize(None)
     )
+
+    logger.info("Datas convertidas e validadas.")
 
     return df
 
@@ -212,8 +278,9 @@ def sort_matches(df: pd.DataFrame) -> pd.DataFrame:
     df = df.sort_values(
         by="match_date",
         ascending=True,
-        na_position="last",
     ).reset_index(drop=True)
+
+    logger.info("Partidas ordenadas cronologicamente.")
 
     return df
 
@@ -233,7 +300,7 @@ def save_parquet(df: pd.DataFrame):
             index=False,
         )
 
-        # Valida o arquivo temporário antes de substituir o definitivo.
+        # Lê o arquivo temporário para validar a gravação.
         validation_df = pd.read_parquet(TEMP_FILE)
 
         if len(validation_df) != len(df):
@@ -246,6 +313,18 @@ def save_parquet(df: pd.DataFrame):
             raise ValueError(
                 "As colunas do Parquet não correspondem "
                 "ao DataFrame original."
+            )
+
+        if not validation_df["match_id"].equals(df["match_id"]):
+            raise ValueError(
+                "Os IDs das partidas foram alterados durante "
+                "a gravação do Parquet."
+            )
+
+        if not validation_df["match_date"].equals(df["match_date"]):
+            raise ValueError(
+                "As datas das partidas foram alteradas durante "
+                "a gravação do Parquet."
             )
 
         # Substitui o arquivo definitivo somente após validação.
@@ -313,6 +392,8 @@ def main():
     df = create_dataframe(matches)
 
     df = validate_match_ids(df)
+
+    df = validate_team_ids(df)
 
     df = remove_duplicates(df)
 
