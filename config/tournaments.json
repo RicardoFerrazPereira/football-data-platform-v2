@@ -1,0 +1,23 @@
+{
+    "source_categories": [
+        {
+            "category_id": 13,
+            "category_name": "Brazil"
+        },
+        {
+            "category_id": 1470,
+            "category_name": "South America"
+        }
+    ],
+    "selected_tournament_ids": [
+        325,
+        390,
+        373,
+        14602,
+        384,
+        480,
+        490,
+        372,
+        92
+    ]
+}
