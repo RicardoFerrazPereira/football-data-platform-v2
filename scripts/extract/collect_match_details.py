@@ -1,4 +1,3 @@
-
 import argparse
 import json
 import logging
@@ -37,7 +36,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BASE_URL = "https://www.sofascore.com/api/v1"
 
 MATCHES_PATH = PROJECT_ROOT / "data" / "processed" / "matches.parquet"
-
 SAVE_PATH = PROJECT_ROOT / "data" / "raw" / "match_details"
 
 DEFAULT_FILTER_YEAR = 2026
@@ -69,7 +67,7 @@ class CollectionError(Exception):
 # =====================================
 
 def parse_arguments() -> argparse.Namespace:
-    """Lê o ano utilizado como filtro das partidas."""
+    """Lê os parâmetros da coleta."""
 
     parser = argparse.ArgumentParser(
         description="Coleta detalhes das partidas do Sofascore."
@@ -83,10 +81,31 @@ def parse_arguments() -> argparse.Namespace:
         help=f"Ano das partidas. Padrão: {DEFAULT_FILTER_YEAR}",
     )
 
+    parser.add_argument(
+        "--match-id",
+        type=int,
+        help="Coleta somente uma partida pelo seu ID, sem exigir o Parquet.",
+    )
+
+    parser.add_argument(
+        "--limit",
+        type=int,
+        help="Limita a quantidade de partidas processadas.",
+    )
+
     args = parser.parse_args()
 
     if not 1 <= args.year <= 9999:
         parser.error("O ano deve estar entre 1 e 9999.")
+
+    if args.match_id is not None and args.match_id <= 0:
+        parser.error("--match-id deve ser um número positivo.")
+
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit deve ser maior que zero.")
+
+    if args.match_id is not None and args.limit is not None:
+        parser.error("Não utilize --match-id e --limit simultaneamente.")
 
     return args
 
@@ -96,10 +115,7 @@ def parse_arguments() -> argparse.Namespace:
 # =====================================
 
 def load_matches(year: int) -> pd.DataFrame:
-    """
-    Carrega as partidas transformadas e seleciona aquelas
-    pertencentes ao ano informado.
-    """
+    """Carrega e valida as partidas do ano informado."""
 
     if not MATCHES_PATH.exists():
         raise FileNotFoundError(
@@ -120,7 +136,6 @@ def load_matches(year: int) -> pd.DataFrame:
             f"{sorted(missing_columns)}"
         )
 
-    # Normaliza as datas para permitir o filtro por ano.
     df["match_date"] = pd.to_datetime(
         df["match_date"],
         errors="coerce",
@@ -130,17 +145,34 @@ def load_matches(year: int) -> pd.DataFrame:
     invalid_dates = df["match_date"].isna().sum()
 
     if invalid_dates:
-        logger.warning(
-            "Partidas com data inválida: %s",
-            invalid_dates,
-        )
+        logger.warning("Partidas com data inválida: %s", invalid_dates)
 
     df = df[df["match_date"].dt.year == year].copy()
 
-    # Remove partidas sem identificador.
-    df = df[df["match_id"].notna()].copy()
+    # Aceita somente IDs numéricos, positivos e inteiros.
+    numeric_ids = pd.to_numeric(
+        df["match_id"],
+        errors="coerce",
+    )
 
-    # Evita requisições duplicadas.
+    valid_ids = (
+        numeric_ids.notna()
+        & numeric_ids.gt(0)
+        & numeric_ids.mod(1).eq(0)
+        & numeric_ids.le(2**63 - 1)
+    )
+
+    invalid_ids = (~valid_ids).sum()
+
+    if invalid_ids:
+        logger.warning(
+            "Partidas com identificador inválido: %s",
+            invalid_ids,
+        )
+
+    df = df.loc[valid_ids].copy()
+    df["match_id"] = numeric_ids.loc[valid_ids].astype("int64")
+
     df = df.drop_duplicates(subset=["match_id"])
 
     logger.info(
@@ -157,10 +189,7 @@ def load_matches(year: int) -> pd.DataFrame:
 # =====================================
 
 def is_valid_json_file(file_path: Path) -> bool:
-    """
-    Verifica se o arquivo existente contém um JSON válido
-    com a estrutura esperada pelo endpoint de detalhes.
-    """
+    """Verifica a estrutura básica do JSON de detalhes."""
 
     if not file_path.exists():
         return False
@@ -169,10 +198,10 @@ def is_valid_json_file(file_path: Path) -> bool:
         with file_path.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
-        if not isinstance(data, dict):
-            return False
-
-        return isinstance(data.get("event"), dict)
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("event"), dict)
+        )
 
     except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return False
@@ -182,19 +211,15 @@ def is_valid_json_file(file_path: Path) -> bool:
 # SAVE RAW JSON
 # =====================================
 
-def save_json_atomic(data: dict[str, Any], output_file: Path) -> None:
-    """
-    Salva o JSON em arquivo temporário e somente depois
-    substitui o arquivo definitivo.
-
-    Isso evita deixar arquivos incompletos em caso de falha.
-    """
+def save_json_atomic(
+    data: dict[str, Any],
+    output_file: Path,
+) -> None:
+    """Grava o JSON temporariamente e substitui o arquivo definitivo."""
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    temp_file = output_file.with_name(
-        output_file.name + ".tmp"
-    )
+    temp_file = output_file.with_name(output_file.name + ".tmp")
 
     try:
         with temp_file.open("w", encoding="utf-8") as file:
@@ -208,8 +233,7 @@ def save_json_atomic(data: dict[str, Any], output_file: Path) -> None:
         os.replace(temp_file, output_file)
 
     finally:
-        if temp_file.exists():
-            temp_file.unlink()
+        temp_file.unlink(missing_ok=True)
 
 
 # =====================================
@@ -218,17 +242,11 @@ def save_json_atomic(data: dict[str, Any], output_file: Path) -> None:
 
 def fetch_with_retry(page, url: str) -> dict[str, Any] | None:
     """
-    Acessa o endpoint utilizando Playwright.
+    Consulta o endpoint de detalhes.
 
-    Retorna:
-        dict: resposta JSON válida.
-        None: partida não encontrada (404).
-
-    Interrompe a coleta:
-        HTTP 403 ou HTTP 429.
-
-    Repete a tentativa:
-        Erros de navegação, resposta inválida e erros HTTP 5xx.
+    Retorna None para HTTP 404.
+    Interrompe a coleta em HTTP 403 ou 429.
+    Repete tentativas em falhas temporárias.
     """
 
     for attempt in range(1, MAX_RETRIES + 1):
@@ -247,9 +265,7 @@ def fetch_with_retry(page, url: str) -> dict[str, Any] | None:
 
             status_code = response.status
 
-            # SUCCESS
             if status_code == 200:
-
                 data = response.json()
 
                 if not isinstance(data, dict):
@@ -257,36 +273,28 @@ def fetch_with_retry(page, url: str) -> dict[str, Any] | None:
                         "Resposta JSON não é um objeto."
                     )
 
-                event = data.get("event")
-
-                if not isinstance(event, dict):
+                if not isinstance(data.get("event"), dict):
                     raise CollectionError(
                         "Resposta não contém o objeto 'event' esperado."
                     )
 
                 return data
 
-            # NOT FOUND
             if status_code == 404:
-                logger.warning(
-                    "HTTP 404 — partida não encontrada."
-                )
+                logger.warning("HTTP 404 — partida não encontrada.")
                 return None
 
-            # FATAL ERRORS
             if status_code in (403, 429):
                 raise FatalHTTPError(
                     f"HTTP {status_code} — acesso negado "
                     "ou limite de requisições atingido."
                 )
 
-            # NON-RETRYABLE CLIENT ERRORS
             if 400 <= status_code < 500:
                 raise NonRetryableHTTPError(
                     f"HTTP {status_code} — erro de requisição."
                 )
 
-            # SERVER ERRORS
             if status_code >= 500:
                 raise CollectionError(
                     f"HTTP {status_code} — erro no servidor."
@@ -316,16 +324,6 @@ def fetch_with_retry(page, url: str) -> dict[str, Any] | None:
                 error,
             )
 
-            if attempt < MAX_RETRIES:
-                wait_time = 2 ** (attempt - 1)
-
-                logger.info(
-                    "Aguardando %ss para tentar novamente...",
-                    wait_time,
-                )
-
-                time.sleep(wait_time)
-
         except Exception as error:
 
             logger.warning(
@@ -335,8 +333,15 @@ def fetch_with_retry(page, url: str) -> dict[str, Any] | None:
                 error,
             )
 
-            if attempt < MAX_RETRIES:
-                time.sleep(2 ** (attempt - 1))
+        if attempt < MAX_RETRIES:
+            wait_time = 2 ** (attempt - 1)
+
+            logger.info(
+                "Aguardando %ss para tentar novamente...",
+                wait_time,
+            )
+
+            time.sleep(wait_time)
 
     raise CollectionError(
         f"Falha após {MAX_RETRIES} tentativas: {url}"
@@ -351,12 +356,7 @@ def collect_match_details(
     page,
     df_matches: pd.DataFrame,
 ) -> dict[str, int]:
-    """
-    Coleta os detalhes das partidas selecionadas.
-
-    Arquivos válidos já existentes são preservados.
-    Arquivos inválidos são substituídos após nova coleta.
-    """
+    """Coleta os detalhes e preserva arquivos existentes válidos."""
 
     total = len(df_matches)
 
@@ -375,7 +375,6 @@ def collect_match_details(
     ):
 
         match_id = int(row.match_id)
-
         output_file = SAVE_PATH / f"{match_id}.json"
 
         logger.info(
@@ -385,17 +384,11 @@ def collect_match_details(
             match_id,
         )
 
-        # CHECK EXISTING FILE
         if output_file.exists():
 
             if is_valid_json_file(output_file):
-
                 stats["existing_valid"] += 1
-
-                logger.info(
-                    "Arquivo existente e válido — pulando."
-                )
-
+                logger.info("Arquivo existente e válido — pulando.")
                 continue
 
             stats["invalid_existing"] += 1
@@ -404,14 +397,12 @@ def collect_match_details(
                 "Arquivo existente inválido — será feita nova coleta."
             )
 
-        # REQUEST
         url = f"{BASE_URL}/event/{match_id}"
 
         try:
             data = fetch_with_retry(page, url)
 
             if data is None:
-
                 stats["not_found"] += 1
 
                 logger.warning(
@@ -419,20 +410,14 @@ def collect_match_details(
                     match_id,
                 )
 
-                if i < total:
-                    time.sleep(SLEEP_BETWEEN_REQUESTS)
+            else:
+                save_json_atomic(data, output_file)
+                stats["collected"] += 1
 
-                continue
-
-            # SAVE RAW JSON
-            save_json_atomic(data, output_file)
-
-            stats["collected"] += 1
-
-            logger.info(
-                "Detalhes salvos: %s",
-                output_file.name,
-            )
+                logger.info(
+                    "Detalhes salvos: %s",
+                    output_file.name,
+                )
 
         except FatalHTTPError:
             logger.exception(
@@ -462,7 +447,6 @@ def collect_match_details(
                 match_id,
             )
 
-        # RATE LIMIT
         if i < total:
             time.sleep(SLEEP_BETWEEN_REQUESTS)
 
@@ -474,12 +458,11 @@ def collect_match_details(
 # =====================================
 
 def count_valid_files(df_matches: pd.DataFrame) -> int:
-    """Conta quantos arquivos válidos existem para as partidas selecionadas."""
+    """Conta os arquivos válidos correspondentes às partidas selecionadas."""
 
     valid_count = 0
 
     for match_id in df_matches["match_id"]:
-
         output_file = SAVE_PATH / f"{int(match_id)}.json"
 
         if is_valid_json_file(output_file):
@@ -496,25 +479,33 @@ def main() -> None:
     """Executa a coleta e apresenta o relatório final."""
 
     args = parse_arguments()
-    filter_year = args.year
 
     logger.info("=" * 60)
     logger.info("COLETA DE DETALHES DAS PARTIDAS")
     logger.info("=" * 60)
 
-    logger.info("Ano selecionado: %s", filter_year)
+    if args.match_id is not None:
+        # Permite testar a API sem depender do Parquet.
+        df_matches = pd.DataFrame({
+            "match_id": [args.match_id],
+        })
+
+        logger.info("Modo de teste: partida única.")
+        logger.info("Match ID: %s", args.match_id)
+
+    else:
+        logger.info("Ano selecionado: %s", args.year)
+
+        df_matches = load_matches(args.year)
+
+        if args.limit is not None:
+            df_matches = df_matches.head(args.limit).copy()
+
     logger.info("Diretório de saída: %s", SAVE_PATH)
 
-    df_matches = load_matches(filter_year)
-
     if df_matches.empty:
-        logger.warning(
-            "Nenhuma partida encontrada para %s.",
-            filter_year,
-        )
+        logger.warning("Nenhuma partida disponível para coleta.")
         return
-
-    stats = None
 
     with sync_playwright() as playwright:
 
@@ -523,9 +514,7 @@ def main() -> None:
         )
 
         try:
-            context = browser.new_context(
-                locale="pt-BR"
-            )
+            context = browser.new_context(locale="pt-BR")
 
             try:
                 page = context.new_page()
@@ -545,7 +534,6 @@ def main() -> None:
         finally:
             browser.close()
 
-    # FINAL REPORT
     valid_files = count_valid_files(df_matches)
 
     logger.info("")
@@ -554,33 +542,16 @@ def main() -> None:
     logger.info("=" * 60)
 
     logger.info("Partidas selecionadas: %s", stats["total"])
-    logger.info(
-        "Arquivos existentes válidos: %s",
-        stats["existing_valid"],
-    )
-    logger.info(
-        "Novas partidas coletadas: %s",
-        stats["collected"],
-    )
-    logger.info(
-        "Partidas não encontradas (404): %s",
-        stats["not_found"],
-    )
-    logger.info(
-        "Partidas com falha: %s",
-        stats["failed"],
-    )
+    logger.info("Arquivos existentes válidos: %s", stats["existing_valid"])
+    logger.info("Novas partidas coletadas: %s", stats["collected"])
+    logger.info("Partidas não encontradas (404): %s", stats["not_found"])
+    logger.info("Partidas com falha: %s", stats["failed"])
     logger.info(
         "Arquivos existentes inválidos identificados: %s",
         stats["invalid_existing"],
     )
-    logger.info(
-        "Arquivos válidos ao final: %s",
-        valid_files,
-    )
-
-    logger.info("ANO: %s", filter_year)
-    logger.info("ARQUIVOS: %s", SAVE_PATH)
+    logger.info("Arquivos válidos ao final: %s", valid_files)
+    logger.info("Diretório: %s", SAVE_PATH)
 
 
 if __name__ == "__main__":
