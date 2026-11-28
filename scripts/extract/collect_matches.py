@@ -1,3 +1,4 @@
+
 import argparse
 import json
 import logging
@@ -12,9 +13,9 @@ from playwright.sync_api import (
 )
 
 
-# =====================================
+# ============================================================
 # LOGGING
-# =====================================
+# ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,16 +26,21 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-# =====================================
-# CONFIG
-# =====================================
+# ============================================================
+# CONFIGURAÇÕES
+# ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 BASE_URL = "https://www.sofascore.com/api/v1"
-DEFAULT_TEAM_ID = 1974
 
-SEASONS_PATH = PROJECT_ROOT / "data" / "raw" / "seasons" / "seasons.json"
+SEASONS_PATH = (
+    PROJECT_ROOT
+    / "data"
+    / "raw"
+    / "seasons"
+    / "seasons.json"
+)
 
 SAVE_PATH = PROJECT_ROOT / "data" / "raw" / "matches"
 RAW_PATH = SAVE_PATH / "raw"
@@ -53,202 +59,40 @@ class NonRetryableHTTPError(RuntimeError):
     """Erro HTTP que não deve gerar novas tentativas."""
 
 
-# =====================================
-# ARGUMENTS
-# =====================================
+# ============================================================
+# ARGUMENTOS
+# ============================================================
 
 def parse_arguments() -> argparse.Namespace:
-    """Interpreta os argumentos utilizados na execução do coletor."""
+    """Interpreta os argumentos de execução do coletor."""
 
     parser = argparse.ArgumentParser(
-        description="Coleta partidas das temporadas disponíveis na plataforma."
+        description=(
+            "Coleta partidas de todas as temporadas "
+            "disponíveis no arquivo consolidado."
+        )
     )
 
-    parser.add_argument(
-        "team_id",
-        nargs="?",
-        type=int,
-        default=DEFAULT_TEAM_ID,
-        help=(
-            f"Identificador de referência da equipe no Sofascore "
-            f"(padrão: {DEFAULT_TEAM_ID})."
-        ),
-    )
-
-    args = parser.parse_args()
-
-    if args.team_id <= 0:
-        parser.error("O TEAM_ID deve ser um número inteiro positivo.")
-
-    return args
+    return parser.parse_args()
 
 
-# =====================================
-# LOAD SEASONS
-# =====================================
+# ============================================================
+# LEITURA E GRAVAÇÃO JSON
+# ============================================================
 
-def load_seasons() -> list[dict[str, Any]]:
-    """
-    Carrega as temporadas consolidadas pelo collect_seasons.py.
+def read_json(file_path: Path) -> Any:
+    """Carrega um arquivo JSON."""
 
-    O arquivo pode conter temporadas de diferentes equipes.
-    Todas as temporadas válidas são consideradas nesta coleta.
-    """
-
-    if not SEASONS_PATH.exists():
-        raise FileNotFoundError(
-            f"Arquivo de seasons não encontrado: {SEASONS_PATH}\n"
-            "Execute primeiro o coletor de temporadas."
-        )
-
-    with SEASONS_PATH.open("r", encoding="utf-8") as file:
-        seasons = json.load(file)
-
-    if not isinstance(seasons, list):
-        raise ValueError(
-            "O arquivo seasons.json não contém uma lista JSON."
-        )
-
-    if not seasons:
-        raise ValueError(
-            "O arquivo seasons.json está vazio. "
-            "A coleta de partidas foi interrompida."
-        )
-
-    valid_seasons = []
-
-    required_fields = [
-        "tournament_id",
-        "tournament_name",
-        "season_id",
-        "season_name",
-    ]
-
-    for season in seasons:
-        if not isinstance(season, dict):
-            logger.warning(
-                "Registro de temporada inválido. Ignorando."
-            )
-            continue
-
-        missing_fields = [
-            field
-            for field in required_fields
-            if season.get(field) is None
-        ]
-
-        if missing_fields:
-            logger.warning(
-                "Temporada ignorada por campos ausentes: %s",
-                missing_fields,
-            )
-            continue
-
-        valid_seasons.append(season)
-
-    if not valid_seasons:
-        raise ValueError(
-            "Nenhuma temporada válida foi encontrada."
-        )
-
-    logger.info("TEMPORADAS CARREGADAS: %s", len(valid_seasons))
-
-    return valid_seasons
-
-
-# =====================================
-# LOAD EXISTING MATCHES
-# INCREMENTAL CONTROL
-# =====================================
-
-def load_existing_matches() -> dict[Any, dict[str, Any]]:
-    """
-    Carrega as partidas já armazenadas em matches.json.
-
-    Utiliza match_id como identificador para evitar duplicações
-    e permitir a atualização de partidas encontradas novamente.
-    """
-
-    matches_file = SAVE_PATH / "matches.json"
-
-    if not matches_file.exists():
-        logger.info(
-            "Nenhuma partida existente. Iniciando coleta do zero."
-        )
-        return {}
-
-    with matches_file.open("r", encoding="utf-8") as file:
-        existing_data = json.load(file)
-
-    if not isinstance(existing_data, list):
-        raise ValueError(
-            "O arquivo matches.json não contém uma lista JSON. "
-            "Coleta interrompida para proteger os dados anteriores."
-        )
-
-    existing_matches = {}
-
-    for match in existing_data:
-        if not isinstance(match, dict):
-            logger.warning(
-                "Registro inválido encontrado em matches.json."
-            )
-            continue
-
-        match_id = match.get("match_id")
-
-        if match_id is None:
-            logger.warning(
-                "Partida sem match_id encontrada no arquivo existente."
-            )
-            continue
-
-        existing_matches[match_id] = match
-
-    logger.info(
-        "PARTIDAS EXISTENTES CARREGADAS: %s",
-        len(existing_matches),
-    )
-
-    return existing_matches
-
-
-# =====================================
-# HELPERS
-# =====================================
-
-def parse_date(timestamp: int | float | None) -> str | None:
-    """
-    Converte Unix timestamp para data no padrão YYYY-MM-DD.
-
-    A conversão utiliza UTC para manter consistência temporal
-    com os dados recebidos da API.
-    """
-
-    if timestamp is None:
-        return None
-
-    try:
-        return datetime.fromtimestamp(
-            timestamp,
-            tz=timezone.utc,
-        ).strftime("%Y-%m-%d")
-
-    except (ValueError, TypeError, OverflowError, OSError) as error:
-        logger.warning(
-            "Timestamp inválido: %s — %s",
-            timestamp,
-            error,
-        )
-        return None
+    with file_path.open("r", encoding="utf-8") as file:
+        return json.load(file)
 
 
 def save_json(data: Any, file_path: Path) -> None:
     """
-    Salva um objeto JSON de maneira atômica.
+    Salva um arquivo JSON de maneira atômica.
 
-    A gravação ocorre primeiro em um arquivo temporário.
-    Após a conclusão, o arquivo definitivo é substituído.
+    A gravação é feita em arquivo temporário.
+    Depois de concluída, substitui o arquivo definitivo.
     """
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -275,112 +119,213 @@ def save_json(data: Any, file_path: Path) -> None:
         raise
 
 
-# =====================================
-# REQUEST WITH RETRY
-# =====================================
+# ============================================================
+# CARREGAMENTO DAS TEMPORADAS
+# ============================================================
 
-def fetch_with_retry(
-    page: Any,
-    url: str,
-    max_retries: int = MAX_RETRIES,
-) -> dict[str, Any]:
+def load_seasons() -> list[dict[str, Any]]:
     """
-    Consulta um endpoint utilizando Playwright.
+    Carrega as temporadas consolidadas pelo collect_seasons.py.
 
-    Repete falhas potencialmente temporárias com espera progressiva.
-    Interrompe imediatamente em erros HTTP não recuperáveis,
-    incluindo recusas de acesso e limites de requisições.
+    Todas as temporadas válidas são consideradas,
+    independentemente de torneio ou equipe.
     """
 
-    if max_retries < 1:
-        raise ValueError(
-            "max_retries deve ser maior ou igual a 1."
+    if not SEASONS_PATH.exists():
+        raise FileNotFoundError(
+            f"Arquivo de temporadas não encontrado: {SEASONS_PATH}\n"
+            "Execute primeiro collect_seasons.py."
         )
 
-    for attempt in range(max_retries):
+    seasons = read_json(SEASONS_PATH)
+
+    if not isinstance(seasons, list):
+        raise ValueError(
+            "O arquivo seasons.json não contém uma lista JSON."
+        )
+
+    if not seasons:
+        raise ValueError(
+            "O arquivo seasons.json está vazio."
+        )
+
+    required_fields = [
+        "tournament_id",
+        "tournament_name",
+        "season_id",
+        "season_name",
+    ]
+
+    valid_seasons = []
+    seen_seasons = set()
+
+    for season in seasons:
+
+        if not isinstance(season, dict):
+            logger.warning(
+                "Registro de temporada inválido. Ignorando."
+            )
+            continue
+
+        missing_fields = [
+            field
+            for field in required_fields
+            if season.get(field) is None
+        ]
+
+        if missing_fields:
+            logger.warning(
+                "Temporada ignorada. Campos ausentes: %s",
+                missing_fields,
+            )
+            continue
+
         try:
-            response = page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=TIMEOUT,
+            tournament_id = int(season["tournament_id"])
+            season_id = int(season["season_id"])
+
+        except (TypeError, ValueError):
+            logger.warning(
+                "Temporada com identificadores inválidos. Ignorando."
             )
+            continue
 
-            if response is None:
-                raise RuntimeError(
-                    "O navegador não recebeu uma resposta do endpoint."
-                )
+        season_key = (tournament_id, season_id)
 
-            status_code = response.status
-
-            logger.info("STATUS HTTP: %s", status_code)
-
-            if status_code == 200:
-                data = response.json()
-
-                if not isinstance(data, dict):
-                    raise ValueError(
-                        "A resposta não possui estrutura JSON de objeto."
-                    )
-
-                return data
-
-            if status_code in (403, 429):
-                raise PermissionError(
-                    f"HTTP {status_code}: acesso recusado ou "
-                    "limite de requisições. Coleta interrompida."
-                )
-
-            if 400 <= status_code < 500:
-                raise NonRetryableHTTPError(
-                    f"Erro HTTP {status_code}. "
-                    "Requisição não será repetida."
-                )
-
-            raise RuntimeError(
-                f"Erro HTTP {status_code}."
+        if season_key in seen_seasons:
+            logger.warning(
+                "Temporada duplicada ignorada: %s",
+                season_key,
             )
+            continue
 
-        except (PermissionError, NonRetryableHTTPError):
-            raise
+        seen_seasons.add(season_key)
+        valid_seasons.append(season)
 
-        except PlaywrightTimeoutError:
-            logger.exception(
-                "TIMEOUT — tentativa %s/%s",
-                attempt + 1,
-                max_retries,
-            )
+    if not valid_seasons:
+        raise ValueError(
+            "Nenhuma temporada válida foi encontrada."
+        )
 
-        except Exception:
-            logger.exception(
-                "FALHA — tentativa %s/%s",
-                attempt + 1,
-                max_retries,
-            )
-
-        if attempt < max_retries - 1:
-            wait_time = 2 ** attempt
-
-            logger.info(
-                "Aguardando %ss antes de tentar novamente.",
-                wait_time,
-            )
-
-            time.sleep(wait_time)
-
-    logger.error(
-        "Falha após %s tentativas: %s",
-        max_retries,
-        url,
+    logger.info(
+        "TEMPORADAS CARREGADAS: %s",
+        len(valid_seasons),
     )
 
-    raise RuntimeError(
-        f"Não foi possível consultar o endpoint: {url}"
+    logger.info(
+        "TORNEIOS REPRESENTADOS: %s",
+        len({
+            season["tournament_id"]
+            for season in valid_seasons
+        }),
     )
 
+    return valid_seasons
 
-# =====================================
-# NORMALIZE EVENT
-# =====================================
+
+# ============================================================
+# CARREGAMENTO DAS PARTIDAS EXISTENTES
+# ============================================================
+
+def load_existing_matches() -> dict[int, dict[str, Any]]:
+    """
+    Carrega as partidas já armazenadas em matches.json.
+
+    O match_id é utilizado como identificador único
+    para evitar duplicações.
+    """
+
+    matches_file = SAVE_PATH / "matches.json"
+
+    if not matches_file.exists():
+        logger.info(
+            "Nenhuma partida existente. Iniciando do zero."
+        )
+        return {}
+
+    existing_data = read_json(matches_file)
+
+    if not isinstance(existing_data, list):
+        raise ValueError(
+            "matches.json não contém uma lista JSON. "
+            "Coleta interrompida para proteger os dados existentes."
+        )
+
+    existing_matches = {}
+
+    for match in existing_data:
+
+        if not isinstance(match, dict):
+            logger.warning(
+                "Registro inválido encontrado em matches.json."
+            )
+            continue
+
+        match_id = match.get("match_id")
+
+        if match_id is None:
+            logger.warning(
+                "Partida sem match_id encontrada."
+            )
+            continue
+
+        try:
+            match_id = int(match_id)
+
+        except (TypeError, ValueError):
+            logger.warning(
+                "Partida com match_id inválido: %s",
+                match_id,
+            )
+            continue
+
+        existing_matches[match_id] = match
+
+    logger.info(
+        "PARTIDAS EXISTENTES CARREGADAS: %s",
+        len(existing_matches),
+    )
+
+    return existing_matches
+
+
+# ============================================================
+# FUNÇÕES AUXILIARES
+# ============================================================
+
+def parse_date(
+    timestamp: int | float | None,
+) -> str | None:
+    """
+    Converte Unix timestamp para YYYY-MM-DD.
+
+    Utiliza UTC para manter consistência temporal.
+    """
+
+    if timestamp is None:
+        return None
+
+    try:
+        return datetime.fromtimestamp(
+            timestamp,
+            tz=timezone.utc,
+        ).strftime("%Y-%m-%d")
+
+    except (
+        ValueError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ) as error:
+
+        logger.warning(
+            "Timestamp inválido: %s — %s",
+            timestamp,
+            error,
+        )
+
+        return None
+
 
 def normalize_event(
     event: dict[str, Any],
@@ -390,10 +335,10 @@ def normalize_event(
     season_name: str,
 ) -> dict[str, Any]:
     """
-    Normaliza um evento da API para o formato padrão do projeto.
+    Normaliza um evento da API para o formato do projeto.
 
-    Inclui informações da partida, torneio, temporada, equipes
-    e placares disponíveis.
+    Preserva informações de partida, torneio, temporada,
+    equipes, situação e placares disponíveis.
     """
 
     home_team = event.get("homeTeam") or {}
@@ -420,27 +365,29 @@ def normalize_event(
         status_data = {}
 
     return {
-        # MATCH
+        # IDENTIFICAÇÃO DA PARTIDA
         "match_id": event.get("id"),
-        "match_date": parse_date(event.get("startTimestamp")),
+        "match_date": parse_date(
+            event.get("startTimestamp")
+        ),
         "status": status_data.get("type"),
         "slug": event.get("slug"),
 
-        # TOURNAMENT
+        # TORNEIO E TEMPORADA
         "tournament_id": tournament_id,
         "tournament_name": tournament_name,
         "season_id": season_id,
         "season_name": season_name,
 
-        # HOME TEAM
+        # MANDANTE
         "home_team_id": home_team.get("id"),
         "home_team_name": home_team.get("name"),
 
-        # AWAY TEAM
+        # VISITANTE
         "away_team_id": away_team.get("id"),
         "away_team_name": away_team.get("name"),
 
-        # SCORE - NORMAL TIME
+        # PLACAR DO TEMPO NORMAL
         "home_score": home_score.get(
             "normaltime",
             home_score.get("display"),
@@ -450,44 +397,164 @@ def normalize_event(
             away_score.get("display"),
         ),
 
-        # SCORE - FIRST HALF
+        # PLACAR DO PRIMEIRO TEMPO
         "home_score_period1": home_score.get("period1"),
         "away_score_period1": away_score.get("period1"),
 
-        # SCORE - SECOND HALF
+        # PLACAR DO SEGUNDO TEMPO
         "home_score_period2": home_score.get("period2"),
         "away_score_period2": away_score.get("period2"),
 
-        # SCORE - PENALTIES
+        # DISPUTA DE PÊNALTIS
         "home_score_penalties": home_score.get("penalties"),
         "away_score_penalties": away_score.get("penalties"),
 
-        # SCORE - SOFASCORE CURRENT
+        # PLACAR ATUAL
         "home_score_current": home_score.get("current"),
         "away_score_current": away_score.get("current"),
     }
 
 
-# =====================================
-# COLLECT ONE SEASON
-# =====================================
+# ============================================================
+# CONSULTA À API COM RETENTATIVAS
+# ============================================================
+
+def fetch_with_retry(
+    page: Any,
+    url: str,
+    max_retries: int = MAX_RETRIES,
+) -> dict[str, Any]:
+    """
+    Consulta o endpoint usando Playwright + Chromium.
+
+    Utiliza a navegação do navegador e lê o conteúdo
+    JSON apresentado no corpo da página.
+
+    Erros temporários podem ser repetidos.
+    HTTP 403 e 429 interrompem a coleta imediatamente.
+    """
+
+    if max_retries < 1:
+        raise ValueError(
+            "max_retries deve ser maior ou igual a 1."
+        )
+
+    for attempt in range(max_retries):
+
+        try:
+            response = page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=TIMEOUT,
+            )
+
+            if response is None:
+                raise RuntimeError(
+                    "O navegador não recebeu resposta do endpoint."
+                )
+
+            status_code = response.status
+
+            logger.info(
+                "STATUS HTTP: %s",
+                status_code,
+            )
+
+            if status_code == 200:
+
+                response_text = (
+                    page.locator("body").inner_text()
+                )
+
+                try:
+                    data = json.loads(response_text)
+
+                except json.JSONDecodeError as error:
+                    raise ValueError(
+                        "A resposta HTTP 200 não contém JSON válido."
+                    ) from error
+
+                if not isinstance(data, dict):
+                    raise ValueError(
+                        "A resposta JSON não é um objeto."
+                    )
+
+                return data
+
+            if status_code in (403, 429):
+                raise PermissionError(
+                    f"HTTP {status_code}: acesso recusado ou "
+                    "limite de requisições. Coleta interrompida."
+                )
+
+            if 400 <= status_code < 500:
+                raise NonRetryableHTTPError(
+                    f"Erro HTTP {status_code}. "
+                    "A requisição não será repetida."
+                )
+
+            raise RuntimeError(
+                f"Erro HTTP {status_code}."
+            )
+
+        except (
+            PermissionError,
+            NonRetryableHTTPError,
+        ):
+            raise
+
+        except PlaywrightTimeoutError:
+
+            logger.exception(
+                "TIMEOUT — tentativa %s/%s",
+                attempt + 1,
+                max_retries,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "FALHA — tentativa %s/%s",
+                attempt + 1,
+                max_retries,
+            )
+
+        if attempt < max_retries - 1:
+
+            wait_time = 2 ** attempt
+
+            logger.info(
+                "Aguardando %s segundos para nova tentativa.",
+                wait_time,
+            )
+
+            time.sleep(wait_time)
+
+    raise RuntimeError(
+        f"Não foi possível consultar o endpoint: {url}"
+    )
+
+
+# ============================================================
+# COLETA DE UMA TEMPORADA
+# ============================================================
 
 def collect_season(
     page: Any,
     season: dict[str, Any],
-) -> dict[Any, dict[str, Any]]:
+) -> dict[int, dict[str, Any]]:
     """
     Coleta todas as páginas de partidas de uma temporada.
 
-    Armazena os registros temporariamente e só os retorna após
-    concluir toda a paginação com sucesso.
+    Os registros são armazenados temporariamente.
+    Só são retornados após a conclusão da paginação.
 
-    Se ocorrer uma falha durante o processo, os registros parciais
-    não serão incorporados ao consolidado.
+    Isso evita incorporar ao consolidado uma temporada
+    cuja coleta tenha sido interrompida.
     """
 
-    tournament_id = season["tournament_id"]
-    season_id = season["season_id"]
+    tournament_id = int(season["tournament_id"])
+    season_id = int(season["season_id"])
 
     tournament_name = season["tournament_name"]
     season_name = season["season_name"]
@@ -502,6 +569,7 @@ def collect_season(
     page_number = 0
 
     while True:
+
         if page_number >= MAX_PAGES_PER_SEASON:
             raise RuntimeError(
                 f"Limite de páginas atingido na temporada {season_id}."
@@ -521,7 +589,10 @@ def collect_season(
             season_name,
         )
 
-        data = fetch_with_retry(page, url)
+        data = fetch_with_retry(
+            page=page,
+            url=url,
+        )
 
         events = data.get("events")
 
@@ -532,24 +603,28 @@ def collect_season(
             )
 
         logger.info(
-            "PÁGINA %s | EVENTOS RECEBIDOS: %s",
-            page_number,
+            "EVENTOS RECEBIDOS NA PÁGINA: %s",
             len(events),
         )
 
-        # Preserva a resposta original de cada página.
+        # Preserva a resposta original da API.
         raw_file = (
             RAW_PATH
-            / f"{tournament_id}_{season_id}_page_{page_number}.json"
+            / f"{tournament_id}_{season_id}"
+            f"_page_{page_number}.json"
         )
 
-        save_json(data, raw_file)
+        save_json(
+            data,
+            raw_file,
+        )
 
         # Normaliza os eventos recebidos.
         for event in events:
+
             if not isinstance(event, dict):
                 logger.warning(
-                    "Evento inválido encontrado. Registro ignorado."
+                    "Evento inválido encontrado. Ignorando."
                 )
                 continue
 
@@ -557,7 +632,17 @@ def collect_season(
 
             if match_id is None:
                 logger.warning(
-                    "Evento sem ID encontrado. Registro ignorado."
+                    "Evento sem identificador encontrado. Ignorando."
+                )
+                continue
+
+            try:
+                match_id = int(match_id)
+
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Identificador de partida inválido: %s",
+                    match_id,
                 )
                 continue
 
@@ -576,21 +661,23 @@ def collect_season(
             len(season_matches),
         )
 
-        # Valida a informação de paginação.
+        # Verifica se existe outra página.
         has_next_page = data.get("hasNextPage")
 
         if not isinstance(has_next_page, bool):
             raise ValueError(
-                f"Campo 'hasNextPage' ausente ou inválido na página "
-                f"{page_number} da temporada {season_id}."
+                f"Campo 'hasNextPage' ausente ou inválido "
+                f"na página {page_number} da temporada {season_id}."
             )
 
         if not has_next_page:
+
             logger.info(
                 "PAGINAÇÃO CONCLUÍDA: %s | %s",
                 tournament_name,
                 season_name,
             )
+
             break
 
         page_number += 1
@@ -605,26 +692,26 @@ def collect_season(
     return season_matches
 
 
-# =====================================
-# COLLECT ALL SEASONS
-# =====================================
+# ============================================================
+# COLETA DE TODAS AS TEMPORADAS
+# ============================================================
 
 def collect_all_seasons(
     seasons: list[dict[str, Any]],
 ) -> tuple[
-    dict[Any, dict[str, Any]],
-    set[tuple[Any, Any]],
-    set[tuple[Any, Any]],
+    dict[int, dict[str, Any]],
+    set[tuple[int, int]],
+    set[tuple[int, int]],
 ]:
     """
-    Coleta partidas de todas as temporadas informadas.
+    Percorre todas as temporadas consolidadas.
 
-    Reutiliza uma única instância do Chromium e processa cada
-    temporada individualmente.
+    Utiliza uma única instância do Chromium.
 
-    Uma falha em determinada temporada não impede a tentativa
-    de coleta das demais. Erros PermissionError interrompem
-    a execução imediatamente.
+    Uma falha individual não impede a tentativa de coleta
+    das demais temporadas.
+
+    HTTP 403 e 429 interrompem a execução imediatamente.
     """
 
     collected_matches = {}
@@ -635,6 +722,7 @@ def collect_all_seasons(
     total_seasons = len(seasons)
 
     with sync_playwright() as playwright:
+
         browser = playwright.chromium.launch(
             headless=HEADLESS
         )
@@ -644,17 +732,29 @@ def collect_all_seasons(
 
             try:
                 page = context.new_page()
+
                 page.set_default_timeout(TIMEOUT)
 
-                for index, season in enumerate(seasons, start=1):
-                    tournament_id = season["tournament_id"]
-                    season_id = season["season_id"]
+                for index, season in enumerate(
+                    seasons,
+                    start=1,
+                ):
 
-                    # A chave composta identifica a temporada dentro
-                    # de seu torneio.
-                    season_key = (tournament_id, season_id)
+                    tournament_id = int(
+                        season["tournament_id"]
+                    )
+
+                    season_id = int(
+                        season["season_id"]
+                    )
+
+                    season_key = (
+                        tournament_id,
+                        season_id,
+                    )
 
                     logger.info("=" * 60)
+
                     logger.info(
                         "TEMPORADA %s/%s",
                         index,
@@ -668,25 +768,34 @@ def collect_all_seasons(
                         )
 
                         # Incorpora somente temporadas concluídas.
-                        collected_matches.update(season_matches)
+                        collected_matches.update(
+                            season_matches
+                        )
 
-                        successful_seasons.add(season_key)
+                        successful_seasons.add(
+                            season_key
+                        )
 
                     except PermissionError:
                         raise
 
                     except Exception as error:
+
                         logger.error(
-                            "FALHA NA TEMPORADA %s (ID: %s) — %s",
+                            "FALHA NA TEMPORADA %s (ID: %s): %s",
                             season.get("season_name"),
                             season_id,
                             error,
                         )
 
-                        failed_seasons.add(season_key)
+                        failed_seasons.add(
+                            season_key
+                        )
 
                     if index < total_seasons:
-                        time.sleep(SLEEP_BETWEEN_SEASONS)
+                        time.sleep(
+                            SLEEP_BETWEEN_SEASONS
+                        )
 
             finally:
                 context.close()
@@ -701,20 +810,21 @@ def collect_all_seasons(
     )
 
 
-# =====================================
-# MERGE EXISTING + NEW
-# =====================================
+# ============================================================
+# CONSOLIDAÇÃO DAS PARTIDAS
+# ============================================================
 
 def merge_matches(
-    existing_matches: dict[Any, dict[str, Any]],
-    collected_matches: dict[Any, dict[str, Any]],
-    successful_seasons: set[tuple[Any, Any]],
-) -> dict[Any, dict[str, Any]]:
+    existing_matches: dict[int, dict[str, Any]],
+    collected_matches: dict[int, dict[str, Any]],
+    successful_seasons: set[tuple[int, int]],
+) -> dict[int, dict[str, Any]]:
     """
-    Consolida partidas novas com as partidas existentes.
+    Consolida partidas existentes e recém-coletadas.
 
-    Temporadas concluídas são atualizadas com os dados novos.
-    Temporadas com falha mantêm os registros anteriores.
+    Temporadas concluídas são substituídas pelos novos registros.
+
+    Temporadas com falha mantêm os dados anteriores.
 
     Partidas sem identificação de temporada também são preservadas.
     """
@@ -722,35 +832,56 @@ def merge_matches(
     merged_matches = {}
 
     for match_id, match in existing_matches.items():
+
         tournament_id = match.get("tournament_id")
         season_id = match.get("season_id")
 
         if tournament_id is None or season_id is None:
+
             merged_matches[match_id] = match
+
             continue
 
-        season_key = (tournament_id, season_id)
+        try:
+            season_key = (
+                int(tournament_id),
+                int(season_id),
+            )
+
+        except (TypeError, ValueError):
+
+            merged_matches[match_id] = match
+
+            continue
 
         if season_key not in successful_seasons:
             merged_matches[match_id] = match
 
-    # Atualiza os registros das temporadas coletadas com sucesso.
-    merged_matches.update(collected_matches)
+    # Adiciona ou atualiza as partidas coletadas.
+    merged_matches.update(
+        collected_matches
+    )
 
-    preserved_count = len(merged_matches) - len(collected_matches)
+    preserved_count = (
+        len(merged_matches)
+        - len(collected_matches)
+    )
 
     logger.info(
         "PARTIDAS EXISTENTES: %s",
         len(existing_matches),
     )
+
     logger.info(
         "PARTIDAS COLETADAS NESTA EXECUÇÃO: %s",
         len(collected_matches),
     )
+
     logger.info(
         "PARTIDAS PRESERVADAS: %s",
         preserved_count,
     )
+
     logger.info(
         "TOTAL CONSOLIDADO: %s",
         len(merged_matches),
@@ -759,49 +890,57 @@ def merge_matches(
     return merged_matches
 
 
-# =====================================
-# MAIN
-# =====================================
+# ============================================================
+# EXECUÇÃO PRINCIPAL
+# ============================================================
 
 def main() -> None:
     """
-    Executa a coleta e consolidação das partidas.
+    Executa o processo completo de coleta de partidas.
 
-    1. Carrega as temporadas consolidadas.
+    1. Carrega as temporadas.
     2. Carrega as partidas existentes.
     3. Coleta as páginas de cada temporada.
-    4. Atualiza partidas de temporadas concluídas.
-    5. Preserva partidas de temporadas com falha.
-    6. Salva o arquivo consolidado matches.json.
+    4. Atualiza temporadas concluídas.
+    5. Preserva temporadas com falha.
+    6. Salva o consolidado matches.json.
     """
 
-    args = parse_arguments()
-    team_id = args.team_id
+    parse_arguments()
 
     logger.info("=" * 60)
+
     logger.info(
-        "INICIANDO COLETA DE PARTIDAS — TEAM_ID DE REFERÊNCIA: %s",
-        team_id,
+        "INICIANDO ETAPA 03 — COLETA DE PARTIDAS"
     )
+
     logger.info("=" * 60)
 
+    # Carrega as temporadas produzidas na etapa 02.
     seasons = load_seasons()
 
+    # Carrega dados anteriores, se existirem.
     existing_matches = load_existing_matches()
 
+    # Consulta todas as temporadas.
     (
         collected_matches,
         successful_seasons,
         failed_seasons,
-    ) = collect_all_seasons(seasons)
+    ) = collect_all_seasons(
+        seasons
+    )
 
+    # Consolida os dados novos com os existentes.
     all_matches = merge_matches(
         existing_matches=existing_matches,
         collected_matches=collected_matches,
         successful_seasons=successful_seasons,
     )
 
-    clean_matches = list(all_matches.values())
+    clean_matches = list(
+        all_matches.values()
+    )
 
     matches_file = SAVE_PATH / "matches.json"
 
@@ -811,36 +950,78 @@ def main() -> None:
     )
 
     logger.info("=" * 60)
-    logger.info("COLETA DE PARTIDAS FINALIZADA")
-    logger.info("TEAM_ID DE REFERÊNCIA: %s", team_id)
-    logger.info("TEMPORADAS PROCESSADAS: %s", len(seasons))
-    logger.info("TEMPORADAS COM SUCESSO: %s", len(successful_seasons))
-    logger.info("TEMPORADAS COM FALHA: %s", len(failed_seasons))
-    logger.info("PARTIDAS COLETADAS: %s", len(collected_matches))
-    logger.info("PARTIDAS ANTERIORES: %s", len(existing_matches))
-    logger.info("TOTAL CONSOLIDADO: %s", len(clean_matches))
+
+    logger.info(
+        "ETAPA 03 FINALIZADA"
+    )
+
+    logger.info(
+        "TEMPORADAS PROCESSADAS: %s",
+        len(seasons),
+    )
+
+    logger.info(
+        "TEMPORADAS COM SUCESSO: %s",
+        len(successful_seasons),
+    )
+
+    logger.info(
+        "TEMPORADAS COM FALHA: %s",
+        len(failed_seasons),
+    )
+
+    logger.info(
+        "PARTIDAS COLETADAS: %s",
+        len(collected_matches),
+    )
+
+    logger.info(
+        "PARTIDAS ANTERIORES: %s",
+        len(existing_matches),
+    )
+
+    logger.info(
+        "TOTAL CONSOLIDADO: %s",
+        len(clean_matches),
+    )
 
     if failed_seasons:
+
         logger.warning(
             "TEMPORADAS COM FALHA: %s",
             sorted(failed_seasons),
         )
 
-    logger.info("ARQUIVO FINAL: %s", matches_file)
+    logger.info(
+        "ARQUIVO FINAL: %s",
+        matches_file,
+    )
+
     logger.info("=" * 60)
 
 
-# =====================================
-# EXECUTION
-# =====================================
+# ============================================================
+# EXECUÇÃO DO SCRIPT
+# ============================================================
 
 if __name__ == "__main__":
+
     try:
         main()
 
+    except KeyboardInterrupt:
+
+        logger.warning(
+            "EXECUÇÃO INTERROMPIDA PELO USUÁRIO."
+        )
+
+        raise SystemExit(130)
+
     except Exception as error:
+
         logger.critical(
             "COLETA INTERROMPIDA: %s",
             error,
         )
+
         raise SystemExit(1)
