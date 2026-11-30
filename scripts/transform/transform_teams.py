@@ -154,6 +154,20 @@ def clean_teams(teams: pd.DataFrame) -> pd.DataFrame:
             f"Exemplos: {examples}"
         )
 
+    # IDs de times devem ser positivos.
+    non_positive_ids = (
+        numeric_ids.notna()
+        & (numeric_ids <= 0)
+    )
+
+    if non_positive_ids.any():
+        examples = numeric_ids[non_positive_ids].head(10).tolist()
+
+        raise ValueError(
+            "Foram encontrados IDs de times não positivos. "
+            f"Exemplos: {examples}"
+        )
+
     # ---------------------------------
     # TEAM NAME
     # ---------------------------------
