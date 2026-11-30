@@ -1,3 +1,4 @@
+
 import argparse
 import json
 import logging
@@ -38,6 +39,7 @@ BASE_URL = "https://www.sofascore.com/api/v1"
 MATCHES_PATH = PROJECT_ROOT / "data" / "processed" / "matches.parquet"
 SAVE_PATH = PROJECT_ROOT / "data" / "raw" / "match_details"
 
+# Ano utilizado quando nenhum argumento de ano é informado.
 DEFAULT_FILTER_YEAR = 2026
 
 HEADLESS = True
@@ -78,7 +80,16 @@ def parse_arguments() -> argparse.Namespace:
         nargs="?",
         type=int,
         default=DEFAULT_FILTER_YEAR,
-        help=f"Ano das partidas. Padrão: {DEFAULT_FILTER_YEAR}",
+        help=(
+            f"Ano das partidas. Padrão: {DEFAULT_FILTER_YEAR}. "
+            "Exemplo: 2025."
+        ),
+    )
+
+    parser.add_argument(
+        "--all-years",
+        action="store_true",
+        help="Coleta partidas de todos os anos disponíveis no Parquet.",
     )
 
     parser.add_argument(
@@ -104,8 +115,18 @@ def parse_arguments() -> argparse.Namespace:
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit deve ser maior que zero.")
 
-    if args.match_id is not None and args.limit is not None:
-        parser.error("Não utilize --match-id e --limit simultaneamente.")
+    if args.match_id is not None and (
+        args.limit is not None or args.all_years
+    ):
+        parser.error(
+            "--match-id não pode ser combinado com "
+            "--limit ou --all-years."
+        )
+
+    if args.all_years and args.year != DEFAULT_FILTER_YEAR:
+        parser.error(
+            "Não informe um ano junto com --all-years."
+        )
 
     return args
 
@@ -114,8 +135,13 @@ def parse_arguments() -> argparse.Namespace:
 # LOAD MATCHES
 # =====================================
 
-def load_matches(year: int) -> pd.DataFrame:
-    """Carrega e valida as partidas do ano informado."""
+def load_matches(year: int | None = None) -> pd.DataFrame:
+    """
+    Carrega as partidas do Parquet.
+
+    Se year for informado, filtra somente aquele ano.
+    Se year for None, retorna todos os anos disponíveis.
+    """
 
     if not MATCHES_PATH.exists():
         raise FileNotFoundError(
@@ -145,9 +171,18 @@ def load_matches(year: int) -> pd.DataFrame:
     invalid_dates = df["match_date"].isna().sum()
 
     if invalid_dates:
-        logger.warning("Partidas com data inválida: %s", invalid_dates)
+        logger.warning(
+            "Partidas com data inválida: %s",
+            invalid_dates,
+        )
 
-    df = df[df["match_date"].dt.year == year].copy()
+    if year is not None:
+        df = df[df["match_date"].dt.year == year].copy()
+
+        logger.info(
+            "Filtro de ano aplicado: %s",
+            year,
+        )
 
     # Aceita somente IDs numéricos, positivos e inteiros.
     numeric_ids = pd.to_numeric(
@@ -176,8 +211,7 @@ def load_matches(year: int) -> pd.DataFrame:
     df = df.drop_duplicates(subset=["match_id"])
 
     logger.info(
-        "Matches selecionados para %s: %s",
-        year,
+        "Matches selecionados para coleta: %s",
         len(df),
     )
 
@@ -188,8 +222,11 @@ def load_matches(year: int) -> pd.DataFrame:
 # VALIDATE EXISTING JSON
 # =====================================
 
-def is_valid_json_file(file_path: Path) -> bool:
-    """Verifica a estrutura básica do JSON de detalhes."""
+def is_valid_json_file(
+    file_path: Path,
+    expected_match_id: int,
+) -> bool:
+    """Verifica se o JSON contém o evento esperado."""
 
     if not file_path.exists():
         return False
@@ -198,12 +235,29 @@ def is_valid_json_file(file_path: Path) -> bool:
         with file_path.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
-        return (
-            isinstance(data, dict)
-            and isinstance(data.get("event"), dict)
-        )
+        if not isinstance(data, dict):
+            return False
 
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        event = data.get("event")
+
+        if not isinstance(event, dict):
+            return False
+
+        # Confirma se o conteúdo corresponde ao ID do arquivo.
+        event_id = event.get("id")
+
+        if event_id is None:
+            return False
+
+        return int(event_id) == expected_match_id
+
+    except (
+        json.JSONDecodeError,
+        OSError,
+        UnicodeDecodeError,
+        TypeError,
+        ValueError,
+    ):
         return False
 
 
@@ -386,7 +440,7 @@ def collect_match_details(
 
         if output_file.exists():
 
-            if is_valid_json_file(output_file):
+            if is_valid_json_file(output_file, match_id):
                 stats["existing_valid"] += 1
                 logger.info("Arquivo existente e válido — pulando.")
                 continue
@@ -394,7 +448,8 @@ def collect_match_details(
             stats["invalid_existing"] += 1
 
             logger.warning(
-                "Arquivo existente inválido — será feita nova coleta."
+                "Arquivo existente inválido ou incompatível — "
+                "será feita nova coleta."
             )
 
         url = f"{BASE_URL}/event/{match_id}"
@@ -411,6 +466,15 @@ def collect_match_details(
                 )
 
             else:
+                # Confirma a identidade da partida antes de salvar.
+                event_id = data["event"].get("id")
+
+                if event_id is None or int(event_id) != match_id:
+                    raise CollectionError(
+                        "O ID do evento retornado não corresponde "
+                        f"ao match_id solicitado: {match_id}"
+                    )
+
                 save_json_atomic(data, output_file)
                 stats["collected"] += 1
 
@@ -465,7 +529,7 @@ def count_valid_files(df_matches: pd.DataFrame) -> int:
     for match_id in df_matches["match_id"]:
         output_file = SAVE_PATH / f"{int(match_id)}.json"
 
-        if is_valid_json_file(output_file):
+        if is_valid_json_file(output_file, int(match_id)):
             valid_count += 1
 
     return valid_count
@@ -494,12 +558,17 @@ def main() -> None:
         logger.info("Match ID: %s", args.match_id)
 
     else:
-        logger.info("Ano selecionado: %s", args.year)
+        if args.all_years:
+            logger.info("Modo de coleta: todos os anos disponíveis.")
+            df_matches = load_matches(year=None)
 
-        df_matches = load_matches(args.year)
+        else:
+            logger.info("Ano selecionado: %s", args.year)
+            df_matches = load_matches(year=args.year)
 
         if args.limit is not None:
             df_matches = df_matches.head(args.limit).copy()
+            logger.info("Limite aplicado: %s partidas.", args.limit)
 
     logger.info("Diretório de saída: %s", SAVE_PATH)
 
