@@ -139,6 +139,13 @@ def parse_arguments() -> argparse.Namespace:
         help="Processa exclusivamente uma partida específica.",
     )
 
+    parser.add_argument(
+        "--team-id",
+        type=int,
+        default=None,
+        help="Filtra partidas de um clube específico pelo ID.",
+    )
+
     args = parser.parse_args()
 
     if not 1 <= args.year <= 9999:
@@ -149,6 +156,9 @@ def parse_arguments() -> argparse.Namespace:
 
     if args.match_id is not None and args.match_id <= 0:
         parser.error("--match-id deve ser maior que zero.")
+
+    if args.team_id is not None and args.team_id <= 0:
+        parser.error("--team-id deve ser maior que zero.")
 
     return args
 
@@ -378,6 +388,7 @@ def load_existing_json(
 # REQUISIÇÃO DE UMA ESCALAÇÃO
 # =============================================================================
 
+
 def fetch_lineup(
     page: Any,
     match_id: int,
@@ -393,6 +404,10 @@ def fetch_lineup(
         FatalHTTPError: HTTP 403 ou 429.
         NonRetryableHTTPError: outros erros HTTP 4xx.
         CollectionError: falhas técnicas e erros HTTP 5xx.
+
+    Diagnóstico:
+        Quando recebe HTTP 403, registra informações da resposta
+        para ajudar a identificar a origem da recusa de acesso.
     """
 
     url = f"{BASE_URL}/{match_id}/lineups"
@@ -416,7 +431,78 @@ def fetch_lineup(
 
     status = response.status
 
+    # -------------------------------------------------------------------------
+    # DIAGNÓSTICO HTTP 403
+    # -------------------------------------------------------------------------
+    # Registra informações da resposta para identificar possíveis restrições
+    # de acesso, páginas de proteção ou recusas do servidor.
+    #
+    # Por segurança, somente cabeçalhos selecionados são registrados.
+    # Cookies e cabeçalhos de autenticação não são coletados.
+    # -------------------------------------------------------------------------
+
+    if status == 403:
+
+        headers = response.headers
+
+        logger.error("=" * 60)
+        logger.error("DIAGNÓSTICO HTTP 403")
+        logger.error("=" * 60)
+
+        logger.error("Match ID: %s", match_id)
+        logger.error("URL consultada: %s", response.url)
+        logger.error("Status HTTP: %s", status)
+
+        diagnostic_headers = (
+            "content-type",
+            "server",
+            "retry-after",
+            "cf-ray",
+            "via",
+            "x-cache",
+            "date",
+            "x-request-id",
+        )
+
+        for header_name in diagnostic_headers:
+
+            header_value = headers.get(header_name)
+
+            if header_value:
+                logger.error(
+                    "Cabeçalho %s: %s",
+                    header_name,
+                    header_value,
+                )
+
+        # Tenta ler o corpo da resposta para identificar se o servidor
+        # devolveu JSON, HTML ou alguma mensagem de proteção.
+        try:
+            response_body = response.text()
+
+            # Limita o tamanho do conteúdo registrado no log.
+            if len(response_body) > 1500:
+                response_body = (
+                    response_body[:1500]
+                    + "\n[CONTEÚDO TRUNCADO — LIMITE DE 1500 CARACTERES]"
+                )
+
+        except Exception as exc:
+            response_body = (
+                f"Não foi possível ler o corpo da resposta: {exc}"
+            )
+
+        logger.error("Corpo da resposta:")
+        logger.error("%s", response_body)
+
+        logger.error("=" * 60)
+        logger.error("FIM DO DIAGNÓSTICO HTTP 403")
+        logger.error("=" * 60)
+
+    # -------------------------------------------------------------------------
     # HTTP 200: processa o JSON.
+    # -------------------------------------------------------------------------
+
     if status == 200:
 
         try:
@@ -435,23 +521,36 @@ def fetch_lineup(
 
         return data
 
+    # -------------------------------------------------------------------------
     # HTTP 404: escalação não encontrada.
+    # -------------------------------------------------------------------------
+
     if status == 404:
         return None
 
-    # HTTP 403/429: interrompe a coleta.
+    # -------------------------------------------------------------------------
+    # HTTP 403/429: interrompe a coleta por bloqueio ou restrição de acesso.
+    # -------------------------------------------------------------------------
+
     if status in (403, 429):
         raise FatalHTTPError(
-            f"HTTP {status} para Match ID {match_id}."
+            f"HTTP {status} — acesso negado ou limite de requisições "
+            f"atingido (Match ID {match_id})."
         )
 
-    # Outros erros 4xx não são repetidos.
+    # -------------------------------------------------------------------------
+    # Outros erros HTTP 4xx não são repetidos.
+    # -------------------------------------------------------------------------
+
     if 400 <= status < 500:
         raise NonRetryableHTTPError(
             f"HTTP {status} para Match ID {match_id}."
         )
 
-    # Erros 5xx podem ser temporários.
+    # -------------------------------------------------------------------------
+    # Erros HTTP 5xx podem ser temporários.
+    # -------------------------------------------------------------------------
+
     if 500 <= status < 600:
         raise CollectionError(
             f"HTTP {status} para Match ID {match_id}."
@@ -750,7 +849,7 @@ def main() -> None:
     # Carrega as partidas do ano solicitado.
     matches = load_matches(args.year)
 
-    # --match-id tem prioridade sobre --limit.
+   # --match-id tem prioridade sobre os demais filtros.
     if args.match_id is not None:
 
         matches = matches[
@@ -768,29 +867,74 @@ def main() -> None:
             args.match_id,
         )
 
-    elif args.limit is not None:
-
-        available_matches = len(matches)
-
-        matches = matches.head(
-            args.limit
-        ).copy()
-
-        logger.info(
-            "Modo de teste: limit=%s | "
-            "Partidas disponíveis=%s | "
-            "Partidas selecionadas=%s",
-            args.limit,
-            available_matches,
-            len(matches),
-        )
-
     else:
 
-        logger.info(
-            "Modo normal | Partidas a processar: %s",
-            len(matches),
-        )
+        # Aplica o filtro opcional por clube.
+        if args.team_id is not None:
+
+            matches = matches[
+                (matches["home_team_id"] == args.team_id)
+                | (matches["away_team_id"] == args.team_id)
+            ].copy()
+
+            logger.info(
+                "Filtro por clube aplicado | "
+                "Team ID=%s | Partidas encontradas=%s",
+                args.team_id,
+                len(matches),
+            )
+
+        # Aplica o limite somente às partidas pendentes.
+        if args.limit is not None:
+
+            available_matches = len(matches)
+
+            pending_match_ids = []
+
+            for match_id in matches["match_id"]:
+
+                output_file = SAVE_PATH / f"{match_id}.json"
+
+                file_exists, existing_data = load_existing_json(
+                    output_file
+                )
+
+                if file_exists and existing_data is not None:
+
+                    confirmed = existing_data.get(
+                        "confirmed",
+                        False,
+                    )
+
+                    player_count = count_players(existing_data)
+
+                    if confirmed is True and player_count > 0:
+                        continue
+
+                pending_match_ids.append(match_id)
+
+            matches = matches[
+                matches["match_id"].isin(pending_match_ids)
+            ].head(args.limit).copy()
+
+            logger.info(
+                "Modo de teste: limit=%s | "
+                "Partidas disponíveis=%s | "
+                "Partidas pendentes=%s | "
+                "Partidas selecionadas=%s",
+                args.limit,
+                available_matches,
+                len(pending_match_ids),
+                len(matches),
+            )
+
+        else:
+
+            logger.info(
+                "Modo normal | Partidas a processar: %s",
+                len(matches),
+            )
+
 
     if matches.empty:
         logger.warning(

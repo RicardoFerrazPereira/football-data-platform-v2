@@ -457,7 +457,7 @@ GROUP BY
 )
 SELECT
 	vm.*,
-	sp.*
+	sp.* EXCLUDE (match_id)
 FROM
 	vasco_matches vm
 LEFT JOIN statistics_pivot sp

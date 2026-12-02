@@ -67,10 +67,13 @@ def parse_arguments() -> argparse.Namespace:
     """Interpreta os argumentos de execução do coletor."""
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Coleta partidas de todas as temporadas "
-            "disponíveis no arquivo consolidado."
-        )
+        description="Coleta partidas das temporadas disponíveis."
+    )
+
+    parser.add_argument(
+        "--season-id",
+        type=int,
+        help="Coleta partidas somente da temporada informada.",
     )
 
     return parser.parse_args()
@@ -123,12 +126,17 @@ def save_json(data: Any, file_path: Path) -> None:
 # CARREGAMENTO DAS TEMPORADAS
 # ============================================================
 
-def load_seasons() -> list[dict[str, Any]]:
+def load_seasons(
+    season_id: int | None = None,
+) -> list[dict[str, Any]]:
     """
     Carrega as temporadas consolidadas pelo collect_seasons.py.
 
     Todas as temporadas válidas são consideradas,
     independentemente de torneio ou equipe.
+
+    Quando season_id é informado, somente a temporada
+    correspondente é retornada.
     """
 
     if not SEASONS_PATH.exists():
@@ -182,7 +190,7 @@ def load_seasons() -> list[dict[str, Any]]:
 
         try:
             tournament_id = int(season["tournament_id"])
-            season_id = int(season["season_id"])
+            current_season_id = int(season["season_id"])
 
         except (TypeError, ValueError):
             logger.warning(
@@ -190,7 +198,10 @@ def load_seasons() -> list[dict[str, Any]]:
             )
             continue
 
-        season_key = (tournament_id, season_id)
+        season_key = (
+            tournament_id,
+            current_season_id,
+        )
 
         if season_key in seen_seasons:
             logger.warning(
@@ -205,6 +216,26 @@ def load_seasons() -> list[dict[str, Any]]:
     if not valid_seasons:
         raise ValueError(
             "Nenhuma temporada válida foi encontrada."
+        )
+
+    # Aplica o filtro somente depois de validar e carregar
+    # todas as temporadas disponíveis.
+    if season_id is not None:
+
+        valid_seasons = [
+            season
+            for season in valid_seasons
+            if int(season["season_id"]) == season_id
+        ]
+
+        if not valid_seasons:
+            raise ValueError(
+                f"Nenhuma temporada encontrada com season_id={season_id}."
+            )
+
+        logger.info(
+            "FILTRO DE TEMPORADA APLICADO: season_id=%s",
+            season_id,
         )
 
     logger.info(
@@ -704,7 +735,7 @@ def collect_all_seasons(
     set[tuple[int, int]],
 ]:
     """
-    Percorre todas as temporadas consolidadas.
+    Percorre todas as temporadas selecionadas.
 
     Utiliza uma única instância do Chromium.
 
@@ -744,13 +775,13 @@ def collect_all_seasons(
                         season["tournament_id"]
                     )
 
-                    season_id = int(
+                    current_season_id = int(
                         season["season_id"]
                     )
 
                     season_key = (
                         tournament_id,
-                        season_id,
+                        current_season_id,
                     )
 
                     logger.info("=" * 60)
@@ -784,7 +815,7 @@ def collect_all_seasons(
                         logger.error(
                             "FALHA NA TEMPORADA %s (ID: %s): %s",
                             season.get("season_name"),
-                            season_id,
+                            current_season_id,
                             error,
                         )
 
@@ -906,8 +937,6 @@ def main() -> None:
     6. Salva o consolidado matches.json.
     """
 
-    parse_arguments()
-
     logger.info("=" * 60)
 
     logger.info(
@@ -917,12 +946,13 @@ def main() -> None:
     logger.info("=" * 60)
 
     # Carrega as temporadas produzidas na etapa 02.
-    seasons = load_seasons()
+    args = parse_arguments()
+    seasons = load_seasons(args.season_id)
 
     # Carrega dados anteriores, se existirem.
     existing_matches = load_existing_matches()
 
-    # Consulta todas as temporadas.
+    # Consulta as temporadas selecionadas.
     (
         collected_matches,
         successful_seasons,

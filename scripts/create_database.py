@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 import duckdb
@@ -11,16 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 PROCESSED_PATH = PROJECT_ROOT / "data" / "processed"
 
-DATABASE_PATH = (
-    PROJECT_ROOT
-    / "database"
-    / "football.duckdb"
-)
-
-DATABASE_PATH.parent.mkdir(
-    parents=True,
-    exist_ok=True
-)
+DATABASE_PATH = PROJECT_ROOT / "database" / "football.duckdb"
 
 
 # =====================================
@@ -38,6 +30,36 @@ datasets = {
 
 
 # =====================================
+# VALIDATE DATASETS
+# =====================================
+
+print("\n================================")
+print("VALIDATING PARQUET FILES")
+print("================================\n")
+
+for file_name in datasets.values():
+
+    file_path = PROCESSED_PATH / file_name
+
+    if not file_path.is_file():
+        raise FileNotFoundError(
+            f"Dataset não encontrado: {file_path}"
+        )
+
+    print(f"OK: {file_name}")
+
+
+# =====================================
+# CREATE DATABASE DIRECTORY
+# =====================================
+
+DATABASE_PATH.parent.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+
+# =====================================
 # CREATE CONNECTION
 # =====================================
 
@@ -47,74 +69,68 @@ print("================================\n")
 
 print(f"Database: {DATABASE_PATH}\n")
 
-con = duckdb.connect(
-    str(DATABASE_PATH)
-)
+con = duckdb.connect(str(DATABASE_PATH))
 
 
-# =====================================
-# CREATE VIEWS
-# =====================================
+try:
 
-for view_name, file_name in datasets.items():
+    # =================================
+    # CREATE DATASET VIEWS
+    # =================================
 
-    file_path = PROCESSED_PATH / file_name
+    for view_name, file_name in datasets.items():
 
-    print("--------------------------------")
-    print(f"Creating view: {view_name}")
-    print("--------------------------------")
+        file_path = (PROCESSED_PATH / file_name).as_posix()
 
-    if not file_path.exists():
+        print("--------------------------------")
+        print(f"Creating view: {view_name}")
+        print("--------------------------------")
 
-        raise FileNotFoundError(
-            f"Dataset não encontrado: {file_path}"
-        )
+        query = f"""
+            CREATE OR REPLACE VIEW {view_name} AS
+            SELECT *
+            FROM read_parquet('{file_path}');
+        """
 
-    query = f"""
-    CREATE OR REPLACE VIEW {view_name} AS
-    SELECT *
-    FROM read_parquet('{file_path.as_posix()}');
-    """
+        con.execute(query)
 
-    con.execute(query)
+        total_rows = con.execute(
+            f"SELECT COUNT(*) FROM {view_name}"
+        ).fetchone()[0]
 
-    total_rows = con.execute(
-        f"SELECT COUNT(*) FROM {view_name}"
-    ).fetchone()[0]
-
-    print("Status: OK")
-    print(f"Rows: {total_rows}\n")
+        print("Status: OK")
+        print(f"Rows: {total_rows}\n")
 
 
-# =====================================
-# LIST VIEWS
-# =====================================
+    # =================================
+    # LIST DATABASE OBJECTS
+    # =================================
 
-print("================================")
-print("DATABASE OBJECTS")
-print("================================\n")
+    print("================================")
+    print("DATABASE OBJECTS")
+    print("================================\n")
 
-objects = con.execute("""
-    SELECT
-        table_name,
-        table_type
-    FROM information_schema.tables
-    WHERE table_schema = 'main'
-    ORDER BY table_name
-""").fetchall()
+    objects = con.execute("""
+        SELECT
+            table_name,
+            table_type
+        FROM information_schema.tables
+        WHERE table_schema = 'main'
+        ORDER BY table_name
+    """).fetchall()
 
-for table_name, table_type in objects:
+    for object_name, object_type in objects:
 
-    print(
-        f"{table_type}: {table_name}"
-    )
+        print(f"{object_type}: {object_name}")
 
 
-# =====================================
-# CLOSE
-# =====================================
+finally:
 
-con.close()
+    # =================================
+    # CLOSE CONNECTION
+    # =================================
+
+    con.close()
 
 
 print("\n================================")

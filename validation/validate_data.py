@@ -9,6 +9,9 @@ import pandas as pd
 
 PROCESSED_PATH = Path("data/processed")
 
+VALID_SIDES = {"home", "away"}
+VALID_PERIODS = {"ALL", "1ST", "2ND"}
+
 # =====================================
 # LOAD DATASETS
 # =====================================
@@ -21,10 +24,14 @@ matches = pd.read_parquet(PROCESSED_PATH / "matches.parquet")
 teams = pd.read_parquet(PROCESSED_PATH / "teams.parquet")
 players = pd.read_parquet(PROCESSED_PATH / "players.parquet")
 lineups = pd.read_parquet(PROCESSED_PATH / "lineups.parquet")
+
 player_statistics = pd.read_parquet(
     PROCESSED_PATH / "player_statistics.parquet"
 )
-statistics = pd.read_parquet(PROCESSED_PATH / "statistics.parquet")
+
+statistics = pd.read_parquet(
+    PROCESSED_PATH / "statistics.parquet"
+)
 
 print("Datasets carregados com sucesso.")
 
@@ -54,6 +61,24 @@ def check_zero(description, count):
 
 def check_info(description, value):
     print(f"[INFO] {description}: {value}")
+
+
+def check_domain(description, series, valid_values):
+    invalid_values = series[
+        series.notna() & ~series.isin(valid_values)
+    ]
+
+    check_zero(
+        description,
+        len(invalid_values)
+    )
+
+    if len(invalid_values) > 0:
+        unexpected = sorted(
+            invalid_values.astype(str).unique().tolist()
+        )
+
+        check_info("Unexpected values", unexpected)
 
 
 # =====================================
@@ -101,7 +126,6 @@ check_zero(
 check_zero("Null player_id", players["player_id"].isnull().sum())
 check_zero("Null player_name", players["player_name"].isnull().sum())
 
-# Position can legitimately be null.
 check_info(
     "Null position (informational)",
     players["position"].isnull().sum()
@@ -116,16 +140,22 @@ section("LINEUPS VALIDATION")
 check_zero("Null match_id", lineups["match_id"].isnull().sum())
 check_zero("Null team_id", lineups["team_id"].isnull().sum())
 check_zero("Null player_id", lineups["player_id"].isnull().sum())
+check_zero("Null side", lineups["side"].isnull().sum())
 
-# =====================================
-# DUPLICATED PLAYER IN MATCH
-# =====================================
+check_domain(
+    "Invalid lineup side",
+    lineups["side"],
+    VALID_SIDES
+)
 
 duplicated_lineups = lineups.duplicated(
     subset=["match_id", "team_id", "player_id"]
 ).sum()
 
-check_zero("Duplicated player in same match", duplicated_lineups)
+check_zero(
+    "Duplicated player in same match",
+    duplicated_lineups
+)
 
 # =====================================
 # PLAYER STATISTICS VALIDATION
@@ -154,6 +184,11 @@ check_zero(
 )
 
 check_zero(
+    "Null side",
+    player_statistics["side"].isnull().sum()
+)
+
+check_zero(
     "Null statistic_name",
     player_statistics["statistic_name"].isnull().sum()
 )
@@ -163,15 +198,29 @@ check_zero(
     player_statistics["value"].isnull().sum()
 )
 
+check_domain(
+    "Invalid player statistics side",
+    player_statistics["side"],
+    VALID_SIDES
+)
+
 # =====================================
 # DUPLICATED PLAYER STATISTICS
 # =====================================
 
 duplicated_stats = player_statistics.duplicated(
-    subset=["match_id", "team_id", "player_id", "statistic_name"]
+    subset=[
+        "match_id",
+        "side",
+        "player_id",
+        "statistic_name"
+    ]
 ).sum()
 
-check_zero("Duplicated player statistics", duplicated_stats)
+check_zero(
+    "Duplicated player statistics",
+    duplicated_stats
+)
 
 # =====================================
 # STATISTICS VALIDATION
@@ -182,12 +231,26 @@ section("STATISTICS VALIDATION")
 check_zero("Null match_id", statistics["match_id"].isnull().sum())
 check_zero("Null period", statistics["period"].isnull().sum())
 check_zero("Null group_name", statistics["group_name"].isnull().sum())
+
 check_zero(
     "Null statistic_key",
     statistics["statistic_key"].isnull().sum()
 )
+
 check_zero("Null team_side", statistics["team_side"].isnull().sum())
 check_zero("Null value", statistics["value"].isnull().sum())
+
+check_domain(
+    "Invalid statistics team_side",
+    statistics["team_side"],
+    VALID_SIDES
+)
+
+check_domain(
+    "Invalid statistics period",
+    statistics["period"],
+    VALID_PERIODS
+)
 
 duplicated_statistics = statistics.duplicated(
     subset=[
@@ -199,7 +262,10 @@ duplicated_statistics = statistics.duplicated(
     ]
 ).sum()
 
-check_zero("Duplicated match statistics", duplicated_statistics)
+check_zero(
+    "Duplicated match statistics",
+    duplicated_statistics
+)
 
 # =====================================
 # INVALID METRICS
@@ -235,7 +301,10 @@ invalid_pass = pass_validation[
     pass_validation["accurate_pass"] > pass_validation["total_pass"]
 ]
 
-check_zero("accuratePass > totalPass", len(invalid_pass))
+check_zero(
+    "accuratePass > totalPass",
+    len(invalid_pass)
+)
 
 # =====================================
 # RELATIONSHIP VALIDATION
@@ -347,13 +416,9 @@ lineup_team_check = lineups[
     indicator=True
 )
 
-invalid_lineup_match_teams = (
-    lineup_team_check["_merge"] != "both"
-).sum()
-
 check_zero(
     "lineups with team_id outside the match",
-    invalid_lineup_match_teams
+    (lineup_team_check["_merge"] != "both").sum()
 )
 
 player_stats_team_check = player_statistics[
@@ -365,13 +430,111 @@ player_stats_team_check = player_statistics[
     indicator=True
 )
 
-invalid_player_stats_match_teams = (
-    player_stats_team_check["_merge"] != "both"
+check_zero(
+    "player_statistics with team_id outside the match",
+    (player_stats_team_check["_merge"] != "both").sum()
+)
+
+# =====================================
+# SIDE AND TEAM CONSISTENCY
+# =====================================
+
+section("SIDE AND TEAM CONSISTENCY")
+
+match_sides = matches[
+    ["match_id", "home_team_id", "away_team_id"]
+]
+
+# -------------------------------------
+# LINEUPS
+# -------------------------------------
+
+lineup_side_check = lineups.merge(
+    match_sides,
+    on="match_id",
+    how="left"
+)
+
+invalid_lineup_side_mapping = (
+    (
+        lineup_side_check["side"].eq("home")
+        & lineup_side_check["team_id"].ne(
+            lineup_side_check["home_team_id"]
+        )
+    )
+    |
+    (
+        lineup_side_check["side"].eq("away")
+        & lineup_side_check["team_id"].ne(
+            lineup_side_check["away_team_id"]
+        )
+    )
+)
+
+check_zero(
+    "lineups with side/team mismatch",
+    invalid_lineup_side_mapping.sum()
+)
+
+# -------------------------------------
+# PLAYER STATISTICS
+# -------------------------------------
+
+player_stats_side_check = player_statistics.merge(
+    match_sides,
+    on="match_id",
+    how="left"
+)
+
+invalid_player_stats_side_mapping = (
+    (
+        player_stats_side_check["side"].eq("home")
+        & player_stats_side_check["team_id"].ne(
+            player_stats_side_check["home_team_id"]
+        )
+    )
+    |
+    (
+        player_stats_side_check["side"].eq("away")
+        & player_stats_side_check["team_id"].ne(
+            player_stats_side_check["away_team_id"]
+        )
+    )
+)
+
+check_zero(
+    "player_statistics with side/team mismatch",
+    invalid_player_stats_side_mapping.sum()
+)
+
+# =====================================
+# PLAYER STATISTICS EXIST IN LINEUPS
+# =====================================
+
+section("PLAYER STATISTICS AND LINEUPS")
+
+lineup_players = lineups[
+    ["match_id", "team_id", "player_id"]
+].drop_duplicates()
+
+player_stats_players = player_statistics[
+    ["match_id", "team_id", "player_id"]
+].drop_duplicates()
+
+player_lineup_check = player_stats_players.merge(
+    lineup_players,
+    on=["match_id", "team_id", "player_id"],
+    how="left",
+    indicator=True
+)
+
+players_without_lineup = (
+    player_lineup_check["_merge"] != "both"
 ).sum()
 
 check_zero(
-    "player_statistics with team_id outside the match",
-    invalid_player_stats_match_teams
+    "Players with statistics but without lineup",
+    players_without_lineup
 )
 
 # =====================================

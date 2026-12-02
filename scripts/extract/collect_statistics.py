@@ -1,283 +1,194 @@
-# =============================================================================
-# collect_statistics.py
-# =============================================================================
-# Coleta estatísticas das partidas do SofaScore utilizando Playwright.
-#
-# Fluxo:
-#   matches.parquet
-#        ↓
-#   filtro por ano
-#        ↓
-#   seleção opcional por --limit ou --match-id
-#        ↓
-#   consulta ao endpoint de estatísticas
-#        ↓
-#   JSON bruto em data/raw/statistics
-#
-# O processo é incremental:
-# - arquivos JSON válidos existentes são ignorados;
-# - arquivos inválidos são coletados novamente;
-# - HTTP 404 é tratado como estatísticas não encontradas;
-# - HTTP 403/429 interrompe a coleta;
-# - erros técnicos e HTTP 5xx podem ser repetidos;
-# - arquivos JSON são gravados atomicamente.
-#
-# Uso:
-#   python scripts/extract/collect_statistics.py 2026
-#
-# Teste limitado:
-#   python scripts/extract/collect_statistics.py 2026 --limit 5
-#
-# Teste de uma partida específica:
-#   python scripts/extract/collect_statistics.py 2026 --match-id 15138021
-# =============================================================================
-
-
-# =============================================================================
-# IMPORTS
-# =============================================================================
 
 import argparse
 import json
-import logging
-import os
+import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
-
 from playwright.sync_api import sync_playwright
 
 
-# =============================================================================
-# LOGGING
-# =============================================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-
-logger = logging.getLogger(__name__)
-
-
-# =============================================================================
+# ============================================================
 # CONFIGURAÇÕES
-# =============================================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# ============================================================
 
 BASE_URL = "https://www.sofascore.com/api/v1/event"
 
-MATCHES_PATH = (
-    PROJECT_ROOT / "data" / "processed" / "matches.parquet"
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-SAVE_PATH = (
-    PROJECT_ROOT / "data" / "raw" / "statistics"
-)
-
-DEFAULT_FILTER_YEAR = 2026
+MATCHES_FILE = PROJECT_ROOT / "data" / "processed" / "matches.parquet"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "raw" / "statistics"
 
 HEADLESS = True
-
 SLEEP_BETWEEN_REQUESTS = 2
 MAX_RETRIES = 3
-NAVIGATION_TIMEOUT = 30_000
+NAVIGATION_TIMEOUT = 30000
 
 
-# =============================================================================
-# EXCEÇÕES PERSONALIZADAS
-# =============================================================================
+# ============================================================
+# EXCEÇÕES
+# ============================================================
 
-class FatalHTTPError(Exception):
-    """Erro HTTP que deve interromper imediatamente a coleta."""
-
-
-class NonRetryableHTTPError(Exception):
-    """Erro HTTP 4xx que não deve ser repetido."""
+class FatalCollectionError(Exception):
+    """Erro que exige interrupção imediata da coleta."""
 
 
-class CollectionError(Exception):
-    """Erro técnico que pode ser submetido à política de retry."""
+# ============================================================
+# ARGUMENTOS
+# ============================================================
+
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Informe um número inteiro.")
+
+    if number <= 0:
+        raise argparse.ArgumentTypeError("O valor precisa ser maior que zero.")
+
+    return number
 
 
-# =============================================================================
-# ARGUMENTOS DA LINHA DE COMANDO
-# =============================================================================
-
-def parse_arguments() -> argparse.Namespace:
-    """Lê e valida os argumentos fornecidos pela linha de comando."""
-
+def parse_arguments():
     parser = argparse.ArgumentParser(
-        description="Coleta estatísticas das partidas do SofaScore."
+        description=(
+            "Coleta estatísticas coletivas das partidas de um determinado ano."
+        )
     )
 
     parser.add_argument(
         "year",
-        nargs="?",
-        type=int,
-        default=DEFAULT_FILTER_YEAR,
-        help=f"Ano das partidas. Padrão: {DEFAULT_FILTER_YEAR}.",
+        type=positive_int,
+        help="Ano da temporada que será coletada. Exemplo: 2026.",
+    )
+
+    selection = parser.add_mutually_exclusive_group(required=True)
+
+    selection.add_argument(
+        "--team-id",
+        type=positive_int,
+        action="append",
+        dest="team_ids",
+        help=(
+            "ID de um clube. Pode ser informado mais de uma vez. "
+            "Exemplo: --team-id 1974 --team-id 1977."
+        ),
+    )
+
+    selection.add_argument(
+        "--all-teams",
+        action="store_true",
+        help="Coleta as estatísticas de todas as partidas do ano.",
     )
 
     parser.add_argument(
         "--limit",
-        type=int,
-        default=None,
-        help="Limita a quantidade de partidas processadas.",
+        type=positive_int,
+        help="Limita a quantidade de partidas selecionadas.",
     )
 
     parser.add_argument(
         "--match-id",
-        type=int,
-        default=None,
-        help=(
-            "Processa somente uma partida específica. "
-            "Tem prioridade sobre --limit."
-        ),
+        type=positive_int,
+        help="Coleta somente uma partida específica.",
     )
 
     args = parser.parse_args()
 
-    if not 1 <= args.year <= 9999:
-        parser.error("O ano deve estar entre 1 e 9999.")
-
-    if args.limit is not None and args.limit <= 0:
-        parser.error("--limit deve ser maior que zero.")
-
-    if args.match_id is not None and args.match_id <= 0:
-        parser.error("--match-id deve ser maior que zero.")
+    if args.team_ids:
+        # Remove IDs repetidos, preservando a ordem.
+        args.team_ids = list(dict.fromkeys(args.team_ids))
 
     return args
 
 
-# =============================================================================
-# CARREGAMENTO DAS PARTIDAS
-# =============================================================================
+# ============================================================
+# CARREGAMENTO E SELEÇÃO DAS PARTIDAS
+# ============================================================
 
-def load_matches(year: int) -> pd.DataFrame:
-    """
-    Carrega matches.parquet, valida as colunas e filtra pelo ano.
-
-    Remove identificadores inválidos e duplicidades, preservando
-    apenas partidas com Match ID inteiro e positivo.
-    """
-
-    if not MATCHES_PATH.exists():
+def load_matches(year, team_ids=None, all_teams=False):
+    if not MATCHES_FILE.exists():
         raise FileNotFoundError(
-            f"Arquivo de partidas não encontrado: {MATCHES_PATH}\n"
-            "Execute primeiro a transformação das partidas."
+            f"Arquivo de partidas não encontrado: {MATCHES_FILE}"
         )
 
-    df = pd.read_parquet(MATCHES_PATH)
+    print(f"\nCarregando partidas: {MATCHES_FILE}")
 
-    logger.info(
-        "Matches carregados: %s",
-        len(df),
-    )
+    matches = pd.read_parquet(MATCHES_FILE)
 
     required_columns = {
         "match_id",
         "match_date",
+        "home_team_id",
+        "away_team_id",
     }
 
-    missing_columns = required_columns - set(df.columns)
+    missing_columns = required_columns - set(matches.columns)
 
     if missing_columns:
         raise ValueError(
-            "Colunas obrigatórias ausentes no arquivo de partidas: "
-            f"{sorted(missing_columns)}"
+            "Colunas obrigatórias ausentes em matches.parquet: "
+            + ", ".join(sorted(missing_columns))
         )
 
-    # Normaliza as datas para permitir o filtro por ano.
-    df["match_date"] = pd.to_datetime(
-        df["match_date"],
-        utc=True,
+    matches = matches.copy()
+
+    matches["match_id"] = pd.to_numeric(
+        matches["match_id"],
         errors="coerce",
     )
 
-    invalid_dates = df["match_date"].isna().sum()
-
-    if invalid_dates:
-        logger.warning(
-            "Partidas descartadas por data inválida: %s",
-            invalid_dates,
-        )
-
-    df = df[df["match_date"].notna()].copy()
-
-    # Filtra pelo ano solicitado.
-    df = df[df["match_date"].dt.year == year].copy()
-
-    # Converte os identificadores para formato numérico.
-    numeric_ids = pd.to_numeric(
-        df["match_id"],
+    matches["match_date"] = pd.to_datetime(
+        matches["match_date"],
         errors="coerce",
     )
 
-    # Aceita somente identificadores inteiros e positivos.
-    valid_ids = (
-        numeric_ids.notna()
-        & (numeric_ids > 0)
-        & (numeric_ids % 1 == 0)
-        & (numeric_ids <= 2**63 - 1)
+    matches = matches.dropna(
+        subset=["match_id", "match_date"]
     )
 
-    invalid_ids = (~valid_ids).sum()
+    matches["match_id"] = matches["match_id"].astype("int64")
 
-    if invalid_ids:
-        logger.warning(
-            "Partidas descartadas por Match ID inválido: %s",
-            invalid_ids,
+    # Seleção obrigatória do ano.
+    matches = matches[
+        matches["match_date"].dt.year == year
+    ].copy()
+
+    # Seleção dos clubes, quando solicitada.
+    if not all_teams:
+        matches["home_team_id"] = pd.to_numeric(
+            matches["home_team_id"],
+            errors="coerce",
         )
 
-    df = df.loc[valid_ids].copy()
+        matches["away_team_id"] = pd.to_numeric(
+            matches["away_team_id"],
+            errors="coerce",
+        )
 
-    df["match_id"] = numeric_ids.loc[valid_ids].astype("int64")
+        team_filter = (
+            matches["home_team_id"].isin(team_ids)
+            | matches["away_team_id"].isin(team_ids)
+        )
 
-    # Remove possíveis duplicidades.
-    df = df.drop_duplicates(
-        subset=["match_id"],
-        keep="first",
+        matches = matches[team_filter].copy()
+
+    matches = (
+        matches
+        .drop_duplicates(subset=["match_id"])
+        .sort_values("match_date")
+        .reset_index(drop=True)
     )
 
-    # Ordena cronologicamente.
-    df = df.sort_values(
-        by=["match_date", "match_id"],
-        ascending=[True, True],
-    ).reset_index(drop=True)
-
-    logger.info(
-        "Matches selecionados para %s: %s",
-        year,
-        len(df),
-    )
-
-    return df
+    return matches
 
 
-# =============================================================================
-# VALIDAÇÃO ESTRUTURAL DO JSON
-# =============================================================================
+# ============================================================
+# VALIDAÇÃO DO JSON
+# ============================================================
 
-def is_valid_statistics_json(data: Any) -> bool:
-    """
-    Valida a estrutura mínima da resposta do endpoint de estatísticas.
-
-    Estrutura esperada:
-
-        statistics
-            └── period
-                 └── groups
-                      └── statisticsItems
-
-    Não exige homeTotal ou awayTotal, pois esses campos não aparecem
-    necessariamente em todos os indicadores.
-    """
-
+def is_valid_statistics_json(data):
     if not isinstance(data, dict):
         return False
 
@@ -286,8 +197,10 @@ def is_valid_statistics_json(data: Any) -> bool:
     if not isinstance(statistics, list):
         return False
 
-    for period in statistics:
+    if not statistics:
+        return False
 
+    for period in statistics:
         if not isinstance(period, dict):
             return False
 
@@ -300,7 +213,6 @@ def is_valid_statistics_json(data: Any) -> bool:
             return False
 
         for group in groups:
-
             if not isinstance(group, dict):
                 return False
 
@@ -313,7 +225,6 @@ def is_valid_statistics_json(data: Any) -> bool:
                 return False
 
             for item in items:
-
                 if not isinstance(item, dict):
                     return False
 
@@ -324,569 +235,302 @@ def is_valid_statistics_json(data: Any) -> bool:
                     "away",
                 }
 
-                if not required_fields.issubset(item):
+                if not required_fields.issubset(item.keys()):
                     return False
 
     return True
 
 
-# =============================================================================
-# CARREGAMENTO DE JSON EXISTENTE
-# =============================================================================
+# ============================================================
+# ARQUIVOS
+# ============================================================
 
-def load_existing_json(
-    output_file: Path,
-) -> tuple[bool, dict[str, Any] | None]:
-    """
-    Carrega e valida um JSON de estatísticas existente.
+def get_output_path(match_id):
+    return OUTPUT_DIR / f"{match_id}.json"
 
-    Retorna:
-        (True, data): arquivo válido.
-        (False, None): arquivo inexistente ou inválido.
-    """
 
-    if not output_file.exists():
-        return False, None
+def existing_valid_file(match_id):
+    output_path = get_output_path(match_id)
+
+    if not output_path.exists():
+        return False
 
     try:
-        with output_file.open(
-            "r",
-            encoding="utf-8",
-        ) as file:
-
+        with output_path.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
-    except (
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ) as exc:
+        if is_valid_statistics_json(data):
+            return True
 
-        logger.warning(
-            "Arquivo JSON inválido: %s | Erro: %s",
-            output_file,
-            exc,
+        print(
+            f"  Arquivo existente inválido. Será coletado novamente: "
+            f"{output_path.name}"
         )
 
-        return False, None
+        return False
 
-    if not is_valid_statistics_json(data):
-
-        logger.warning(
-            "Arquivo JSON com estrutura inválida: %s",
-            output_file,
+    except (json.JSONDecodeError, OSError):
+        print(
+            f"  Não foi possível validar o arquivo existente: "
+            f"{output_path.name}"
         )
 
-        return False, None
-
-    return True, data
+        return False
 
 
-# =============================================================================
-# REQUISIÇÃO DE ESTATÍSTICAS
-# =============================================================================
+def save_json_atomic(match_id, data):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-def fetch_statistics(
-    page: Any,
-    match_id: int,
-) -> dict[str, Any] | None:
-    """
-    Consulta as estatísticas de uma partida utilizando Playwright.
+    output_path = get_output_path(match_id)
+    temporary_path = output_path.with_suffix(".tmp")
 
-    Retorna:
-        dict: resposta JSON válida.
-        None: HTTP 404.
+    with temporary_path.open("w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            ensure_ascii=False,
+            indent=2,
+        )
 
-    Levanta:
-        FatalHTTPError: HTTP 403 ou 429.
-        NonRetryableHTTPError: outros erros 4xx.
-        CollectionError: erros técnicos e HTTP 5xx.
-    """
+    temporary_path.replace(output_path)
 
+
+# ============================================================
+# REQUISIÇÃO
+# ============================================================
+
+def fetch_statistics(page, match_id):
     url = f"{BASE_URL}/{match_id}/statistics"
 
-    try:
-        response = page.goto(
-            url,
-            wait_until="domcontentloaded",
-            timeout=NAVIGATION_TIMEOUT,
-        )
-
-    except Exception as exc:
-        raise CollectionError(
-            f"Erro de navegação no Match ID {match_id}: {exc}"
-        ) from exc
+    response = page.goto(
+        url,
+        wait_until="domcontentloaded",
+        timeout=NAVIGATION_TIMEOUT,
+    )
 
     if response is None:
-        raise CollectionError(
-            f"Nenhuma resposta HTTP para Match ID {match_id}."
+        raise RuntimeError(
+            f"Não foi recebida resposta HTTP para a partida {match_id}."
         )
 
     status = response.status
 
-    # HTTP 200: processa o JSON.
-    if status == 200:
+    if status == 403:
+        raise FatalCollectionError(
+            "HTTP 403: acesso proibido pelo servidor."
+        )
 
-        try:
-            data = response.json()
+    if status == 429:
+        raise FatalCollectionError(
+            "HTTP 429: limite de requisições atingido."
+        )
 
-        except Exception as exc:
-            raise CollectionError(
-                f"Resposta não pôde ser convertida para JSON "
-                f"(Match ID {match_id})."
-            ) from exc
-
-        if not is_valid_statistics_json(data):
-            raise CollectionError(
-                f"JSON de estatísticas com estrutura inválida "
-                f"(Match ID {match_id})."
-            )
-
-        return data
-
-    # HTTP 404: estatísticas não encontradas.
     if status == 404:
+        print(f"  HTTP 404: estatísticas não encontradas.")
         return None
 
-    # HTTP 403/429: interrompe a coleta.
-    if status in (403, 429):
-        raise FatalHTTPError(
-            f"HTTP {status} para Match ID {match_id}."
+    if status >= 500:
+        raise RuntimeError(
+            f"Erro HTTP {status} no servidor."
         )
 
-    # Outros erros 4xx não são repetidos.
-    if 400 <= status < 500:
-        raise NonRetryableHTTPError(
-            f"HTTP {status} para Match ID {match_id}."
+    if status != 200:
+        raise FatalCollectionError(
+            f"HTTP {status}: requisição não autorizada ou inválida."
         )
-
-    # Erros 5xx podem ser temporários.
-    if 500 <= status < 600:
-        raise CollectionError(
-            f"HTTP {status} para Match ID {match_id}."
-        )
-
-    raise CollectionError(
-        f"Status HTTP inesperado {status} "
-        f"para Match ID {match_id}."
-    )
-
-
-# =============================================================================
-# RETRY DA CONSULTA
-# =============================================================================
-
-def fetch_with_retry(
-    page: Any,
-    match_id: int,
-) -> tuple[str, dict[str, Any] | None]:
-    """
-    Executa a consulta aplicando a política de retry.
-
-    Retorna:
-        ("ok", data): sucesso.
-        ("not_found", None): HTTP 404.
-        ("error", None): falha não recuperável para a partida.
-
-    HTTP 403/429 são propagados para interromper a coleta.
-    """
-
-    for attempt in range(1, MAX_RETRIES + 1):
-
-        try:
-            data = fetch_statistics(
-                page,
-                match_id,
-            )
-
-            if data is None:
-                return "not_found", None
-
-            return "ok", data
-
-        except FatalHTTPError:
-            raise
-
-        except NonRetryableHTTPError as exc:
-
-            logger.error(
-                "Erro não recuperável | Match ID: %s | %s",
-                match_id,
-                exc,
-            )
-
-            return "error", None
-
-        except CollectionError as exc:
-
-            logger.warning(
-                "Tentativa %s/%s falhou | Match ID: %s | %s",
-                attempt,
-                MAX_RETRIES,
-                match_id,
-                exc,
-            )
-
-            if attempt < MAX_RETRIES:
-
-                wait_seconds = 2 ** (attempt - 1)
-
-                logger.info(
-                    "Aguardando %s segundo(s) antes da nova tentativa...",
-                    wait_seconds,
-                )
-
-                time.sleep(wait_seconds)
-
-            else:
-
-                logger.error(
-                    "Todas as tentativas falharam | Match ID: %s",
-                    match_id,
-                )
-
-    return "error", None
-
-
-# =============================================================================
-# SALVAMENTO ATÔMICO
-# =============================================================================
-
-def save_json_atomic(
-    data: dict[str, Any],
-    output_file: Path,
-) -> None:
-    """
-    Salva o JSON utilizando arquivo temporário e substituição atômica.
-
-    O arquivo temporário é removido caso ocorra uma falha durante
-    a gravação ou substituição.
-    """
-
-    output_file.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    temp_file = output_file.with_suffix(
-        output_file.suffix + ".tmp"
-    )
 
     try:
-        with temp_file.open(
-            "w",
-            encoding="utf-8",
-        ) as file:
+        data = response.json()
+    except Exception as error:
+        raise RuntimeError(
+            f"Não foi possível interpretar o JSON: {error}"
+        )
 
-            json.dump(
-                data,
-                file,
-                ensure_ascii=False,
-                indent=2,
+    if not is_valid_statistics_json(data):
+        raise RuntimeError(
+            "A resposta não apresentou a estrutura esperada de estatísticas."
+        )
+
+    return data
+
+
+def fetch_with_retry(page, match_id):
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return fetch_statistics(page, match_id)
+
+        except FatalCollectionError:
+            raise
+
+        except Exception as error:
+            print(
+                f"  Tentativa {attempt}/{MAX_RETRIES} falhou: {error}"
             )
 
-        os.replace(
-            temp_file,
-            output_file,
-        )
+            if attempt == MAX_RETRIES:
+                print("  Partida não coletada após as tentativas.")
+                return False
 
-    finally:
-        if temp_file.exists():
-            temp_file.unlink()
+            wait_time = 2 ** (attempt - 1)
+
+            print(f"  Aguardando {wait_time} segundo(s)...")
+            time.sleep(wait_time)
+
+    return False
 
 
-# =============================================================================
-# PROCESSAMENTO DE UMA PARTIDA
-# =============================================================================
+# ============================================================
+# PROCESSAMENTO
+# ============================================================
 
-def process_match(
-    page: Any,
-    match_id: int,
-) -> str:
-    """
-    Processa uma partida.
-
-    Regras:
-    1. JSON existente e válido: ignora a partida.
-    2. JSON inexistente: realiza nova coleta.
-    3. JSON inválido: realiza nova coleta.
-    4. HTTP 404: registra estatísticas não encontradas.
-    5. HTTP 200 com estrutura válida: salva o JSON bruto.
-
-    Retorna uma categoria utilizada pelos contadores.
-    """
-
-    output_file = SAVE_PATH / f"{match_id}.json"
-
-    file_exists, existing_data = load_existing_json(
-        output_file
-    )
-
-    # Arquivo existente e válido.
-    if file_exists and existing_data is not None:
-
-        logger.info(
-            "Arquivo válido já existe — pulando: %s",
-            output_file.name,
-        )
-
+def process_match(page, match_id):
+    if existing_valid_file(match_id):
+        print(f"  Já existe um arquivo válido. Pulando.")
         return "skipped"
 
-    # Arquivo inexistente ou inválido.
-    logger.info(
-        "Arquivo inexistente ou inválido — realizando nova coleta."
-    )
+    print(f"\nPartida {match_id}")
 
-    # Consulta ao SofaScore.
-    status, data = fetch_with_retry(
-        page,
-        match_id,
-    )
+    data = fetch_with_retry(page, match_id)
 
-    if status == "not_found":
+    if data is False:
+        return "error"
 
-        logger.warning(
-            "Estatísticas não encontradas (HTTP 404)."
-        )
-
+    if data is None:
         return "not_found"
 
-    if status == "error" or data is None:
+    save_json_atomic(match_id, data)
 
-        logger.error(
-            "Falha técnica na coleta."
-        )
+    print(f"  Estatísticas salvas: {match_id}.json")
 
-        return "failed"
-
-    # Salva a resposta válida.
-    save_json_atomic(
-        data,
-        output_file,
-    )
-
-    logger.info(
-        "Novas estatísticas coletadas e salvas: %s",
-        output_file.name,
-    )
-
-    return "new"
+    return "collected"
 
 
-# =============================================================================
-# FUNÇÃO PRINCIPAL
-# =============================================================================
+# ============================================================
+# EXECUÇÃO
+# ============================================================
 
-def main() -> None:
-    """Executa o processo completo de coleta de estatísticas."""
-
+def main():
     args = parse_arguments()
 
-    logger.info("=" * 60)
-    logger.info("COLETA DE ESTATÍSTICAS")
-    logger.info("=" * 60)
+    team_ids = args.team_ids
+    all_teams = args.all_teams
 
-    logger.info(
-        "Ano selecionado: %s",
-        args.year,
-    )
+    if all_teams:
+        selection_description = "Todos os clubes"
+    else:
+        selection_description = (
+            "Clubes: " + ", ".join(str(team_id) for team_id in team_ids)
+        )
 
-    logger.info(
-        "Diretório de saída: %s",
-        SAVE_PATH,
-    )
+    print("\n" + "=" * 60)
+    print("COLETA DE ESTATÍSTICAS DAS PARTIDAS")
+    print("=" * 60)
+    print(f"Ano: {args.year}")
+    print(f"Seleção: {selection_description}")
 
-    # Carrega as partidas.
     matches = load_matches(
-        args.year
+        year=args.year,
+        team_ids=team_ids,
+        all_teams=all_teams,
     )
 
-    # --match-id tem prioridade sobre --limit.
-    if args.match_id is not None:
+    print(f"Partidas encontradas para a seleção: {len(matches)}")
 
+    if matches.empty:
+        print("\nNenhuma partida encontrada. Encerrando.")
+        return
+
+    # Uma partida específica tem prioridade sobre o limite.
+    if args.match_id is not None:
         matches = matches[
             matches["match_id"] == args.match_id
         ].copy()
 
         if matches.empty:
-            raise ValueError(
-                f"Match ID {args.match_id} não encontrado "
-                f"entre as partidas de {args.year}."
+            print(
+                "\nA partida informada não pertence ao ano ou à seleção "
+                "de clubes escolhida."
             )
-
-        logger.info(
-            "Modo de teste: match-id=%s | Partidas selecionadas: 1",
-            args.match_id,
-        )
+            return
 
     elif args.limit is not None:
+        matches = matches.head(args.limit).copy()
 
-        available_matches = len(matches)
+    print(f"Partidas selecionadas para processamento: {len(matches)}")
 
-        matches = matches.head(
-            args.limit
-        ).copy()
+    print("\nPeríodo selecionado:")
+    print(f"  Primeira partida: {matches.iloc[0]['match_date']}")
+    print(f"  Última partida:   {matches.iloc[-1]['match_date']}")
 
-        logger.info(
-            "Modo de teste: limit=%s | "
-            "Partidas disponíveis=%s | "
-            "Partidas selecionadas=%s",
-            args.limit,
-            available_matches,
-            len(matches),
-        )
+    print("\nA coleta será iniciada.")
+    print("O intervalo entre requisições será de 2 segundos.")
+    print("HTTP 403 ou 429 interrompe a execução.")
+    print("=" * 60)
 
-    else:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-        logger.info(
-            "Modo normal | Partidas selecionadas: %s",
-            len(matches),
-        )
-
-    total_matches = len(matches)
-
-    # Não abre o navegador se não houver partidas.
-    if total_matches == 0:
-
-        logger.warning(
-            "Nenhuma partida encontrada para processamento."
-        )
-
-        return
-
-    # Garante que o diretório de saída exista.
-    SAVE_PATH.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    # Contadores da execução.
-    counters = {
-        "new": 0,
+    results = {
+        "collected": 0,
         "skipped": 0,
         "not_found": 0,
-        "failed": 0,
+        "error": 0,
     }
 
-    # Inicializa Playwright.
     with sync_playwright() as playwright:
-
         browser = playwright.chromium.launch(
             headless=HEADLESS
         )
 
+        page = browser.new_page()
+        page.set_default_navigation_timeout(NAVIGATION_TIMEOUT)
+
         try:
-            context = browser.new_context(
-                locale="pt-BR"
-            )
+            for index, row in matches.iterrows():
+                match_id = int(row["match_id"])
 
-            try:
-                page = context.new_page()
-
-                page.set_default_navigation_timeout(
-                    NAVIGATION_TIMEOUT
+                print(
+                    f"\n[{len(results) and sum(results.values()) + 1}/"
+                    f"{len(matches)}] "
+                    f"{row['match_date'].date()} | ID {match_id}"
                 )
 
-                # Loop principal.
-                for index, row in enumerate(
-                    matches.itertuples(index=False),
-                    start=1,
-                ):
+                try:
+                    result = process_match(page, match_id)
 
-                    match_id = int(row.match_id)
-
-                    logger.info(
-                        "[%s/%s] Match ID: %s",
-                        index,
-                        total_matches,
-                        match_id,
+                except FatalCollectionError as error:
+                    print(f"\nCOLETA INTERROMPIDA: {error}")
+                    print(
+                        "Nenhuma nova tentativa será realizada nesta execução."
                     )
+                    break
 
-                    try:
-                        result = process_match(
-                            page,
-                            match_id,
-                        )
+                results[result] += 1
 
-                        counters[result] += 1
-
-                    except FatalHTTPError:
-
-                        logger.critical(
-                            "Erro fatal encontrado. Coleta interrompida."
-                        )
-
-                        raise
-
-                    except Exception:
-
-                        logger.exception(
-                            "Erro inesperado no Match ID %s.",
-                            match_id,
-                        )
-
-                        counters["failed"] += 1
-
-                    # Intervalo entre partidas.
-                    if index < total_matches:
-
-                        time.sleep(
-                            SLEEP_BETWEEN_REQUESTS
-                        )
-
-            finally:
-                context.close()
+                # Intervalo entre partidas processadas.
+                if index != matches.index[-1]:
+                    time.sleep(SLEEP_BETWEEN_REQUESTS)
 
         finally:
             browser.close()
 
-    # Relatório final.
-    logger.info("")
-    logger.info("=" * 60)
-    logger.info("COLETA DE ESTATÍSTICAS FINALIZADA")
-    logger.info("=" * 60)
+    print("\n" + "=" * 60)
+    print("RESUMO DA COLETA")
+    print("=" * 60)
+    print(f"Coletadas:       {results['collected']}")
+    print(f"Já existentes:   {results['skipped']}")
+    print(f"Não encontradas: {results['not_found']}")
+    print(f"Com erro:        {results['error']}")
+    print("=" * 60)
 
-    logger.info(
-        "Ano: %s",
-        args.year,
-    )
-
-    logger.info(
-        "Partidas processadas: %s",
-        total_matches,
-    )
-
-    logger.info(
-        "Novas coletas: %s",
-        counters["new"],
-    )
-
-    logger.info(
-        "Arquivos existentes válidos: %s",
-        counters["skipped"],
-    )
-
-    logger.info(
-        "Não encontradas (HTTP 404): %s",
-        counters["not_found"],
-    )
-
-    logger.info(
-        "Falhas técnicas: %s",
-        counters["failed"],
-    )
-
-    logger.info(
-        "Diretório: %s",
-        SAVE_PATH,
-    )
-
-    logger.info("=" * 60)
-
-
-# =============================================================================
-# PONTO DE ENTRADA
-# =============================================================================
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+
+    except KeyboardInterrupt:
+        print("\nExecução interrompida pelo usuário.")
+        sys.exit(1)
+
+    except Exception as error:
+        print(f"\nERRO: {error}")
+        sys.exit(1)
