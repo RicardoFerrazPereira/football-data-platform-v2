@@ -1,3 +1,4 @@
+
 import logging
 from pathlib import Path
 
@@ -24,9 +25,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 PROCESSED_PATH = PROJECT_ROOT / "data" / "processed"
-
 DATABASE_PATH = PROJECT_ROOT / "database" / "football.duckdb"
-
 SQL_VIEWS_PATH = PROJECT_ROOT / "sql" / "views"
 
 
@@ -44,46 +43,114 @@ TABLES = {
 }
 
 
+# Ordem respeita as dependências entre views.
+VIEW_BUILD_ORDER = [
+    "vw_vasco_matches",
+    "vw_vasco_player_match_statistics",
+    "vw_vasco_team_period_statistics",
+    "vw_vasco_team_statistics",
+    "vw_vasco_player_season_metrics",
+]
+
+
+# =====================================
+# SQL HELPERS
+# =====================================
+
+def quote_identifier(identifier):
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def quote_literal(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 # =====================================
 # VALIDATE FILES
 # =====================================
 
 def validate_files():
-    """
-    Verifica se todos os arquivos Parquet
-    necessários existem antes da construção.
-    """
-
-    logger.info("Validando arquivos Parquet...")
+    logger.info("Validando arquivos necessários...")
 
     missing_files = []
 
     for table_name, file_name in TABLES.items():
-
         file_path = PROCESSED_PATH / file_name
 
         if not file_path.exists():
-
             missing_files.append(str(file_path))
-
-            logger.error(
-                f"Arquivo ausente para tabela '{table_name}': "
-                f"{file_path}"
-            )
-
+            logger.error(f"Parquet ausente: {file_path}")
         else:
+            logger.info(f"Parquet encontrado: {file_name}")
 
-            logger.info(
-                f"Arquivo encontrado para '{table_name}': "
-                f"{file_path.name}"
-            )
+    for view_name in VIEW_BUILD_ORDER:
+        sql_file = SQL_VIEWS_PATH / f"{view_name}.sql"
+
+        if not sql_file.exists():
+            missing_files.append(str(sql_file))
+            logger.error(f"SQL ausente: {sql_file}")
+        else:
+            logger.info(f"SQL encontrado: {sql_file.name}")
 
     if missing_files:
-
         raise FileNotFoundError(
-            "Arquivos Parquet obrigatórios não encontrados:\n"
+            "Arquivos obrigatórios não encontrados:\n"
             + "\n".join(missing_files)
         )
+
+    logger.info("Arquivos validados.")
+
+
+# =====================================
+# VALIDATE DATABASE OBJECTS
+# =====================================
+
+def validate_database_objects(conn):
+    """
+    Confirma que as seis estruturas-base são tabelas
+    físicas e as cinco estruturas analíticas são views.
+    """
+
+    logger.info("Validando estruturas existentes no DuckDB...")
+
+    objects = conn.execute("""
+        SELECT table_name, table_type
+        FROM information_schema.tables
+        WHERE table_schema = 'main'
+    """).fetchall()
+
+    object_types = {
+        name: object_type
+        for name, object_type in objects
+    }
+
+    errors = []
+
+    for table_name in TABLES:
+        actual_type = object_types.get(table_name)
+
+        if actual_type != "BASE TABLE":
+            errors.append(
+                f"{table_name}: esperado BASE TABLE, "
+                f"encontrado {actual_type}"
+            )
+
+    for view_name in VIEW_BUILD_ORDER:
+        actual_type = object_types.get(view_name)
+
+        if actual_type != "VIEW":
+            errors.append(
+                f"{view_name}: esperado VIEW, "
+                f"encontrado {actual_type}"
+            )
+
+    if errors:
+        raise RuntimeError(
+            "Estruturas incompatíveis com a arquitetura esperada:\n"
+            + "\n".join(errors)
+        )
+
+    logger.info("As 11 estruturas estão com os tipos corretos.")
 
 
 # =====================================
@@ -92,123 +159,109 @@ def validate_files():
 
 def build_tables(conn):
     """
-    Cria ou substitui as tabelas DuckDB
-    a partir dos arquivos Parquet.
+    Atualiza as tabelas físicas a partir dos Parquets,
+    preservando os objetos e suas dependências.
     """
 
-    logger.info("Construindo tabelas DuckDB...")
+    logger.info("Atualizando tabelas físicas...")
 
     for table_name, file_name in TABLES.items():
 
         parquet_path = PROCESSED_PATH / file_name
 
-        logger.info(
-            f"Criando/atualizando tabela: {table_name}"
-        )
+        table = f"main.{quote_identifier(table_name)}"
+        parquet = quote_literal(parquet_path.as_posix())
 
-        query = f"""
-        CREATE OR REPLACE TABLE {table_name} AS
-        SELECT *
-        FROM read_parquet('{parquet_path.as_posix()}')
-        """
+        logger.info(f"Atualizando tabela: {table_name}")
 
-        conn.execute(query)
+        conn.execute(f"DELETE FROM {table}")
 
-        row_count = conn.execute(
-            f"SELECT COUNT(*) FROM {table_name}"
+        conn.execute(f"""
+            INSERT INTO {table}
+            SELECT *
+            FROM read_parquet({parquet})
+        """)
+
+        table_count = conn.execute(
+            f"SELECT COUNT(*) FROM {table}"
         ).fetchone()[0]
 
+        parquet_count = conn.execute(f"""
+            SELECT COUNT(*)
+            FROM read_parquet({parquet})
+        """).fetchone()[0]
+
+        if table_count != parquet_count:
+            raise RuntimeError(
+                f"Contagem divergente em '{table_name}': "
+                f"tabela={table_count}, parquet={parquet_count}"
+            )
+
         logger.info(
-            f"Tabela '{table_name}' atualizada "
-            f"com {row_count:,} registros"
+            f"Tabela '{table_name}' atualizada: "
+            f"{table_count:,} registros."
         )
 
 
 # =====================================
-# EXECUTE VIEWS
+# BUILD VIEWS
 # =====================================
 
 def build_views(conn):
     """
-    Executa todos os arquivos SQL da pasta
-    sql/views para criar as views analíticas.
+    Executa os SQLs na ordem de dependência definida.
     """
 
-    logger.info("Construindo views analíticas...")
+    logger.info("Atualizando views analíticas...")
 
-    sql_files = sorted(SQL_VIEWS_PATH.glob("*.sql"))
+    for view_name in VIEW_BUILD_ORDER:
 
-    if not sql_files:
+        sql_file = SQL_VIEWS_PATH / f"{view_name}.sql"
 
-        raise FileNotFoundError(
-            f"Nenhum arquivo SQL encontrado em: "
-            f"{SQL_VIEWS_PATH}"
-        )
+        logger.info(f"Executando: {sql_file.name}")
 
-    for sql_file in sql_files:
-
-        logger.info(
-            f"Executando view SQL: {sql_file.name}"
-        )
-
-        sql = sql_file.read_text(
-            encoding="utf-8"
-        )
+        sql = sql_file.read_text(encoding="utf-8")
 
         conn.execute(sql)
 
+        logger.info(f"View atualizada: {view_name}")
+
+
+# =====================================
+# VALIDATE FINAL STRUCTURES
+# =====================================
+
+def validate_structures(conn):
+    """
+    Confirma tipos e acessibilidade das tabelas e views.
+    """
+
+    logger.info("Validando estruturas finais...")
+
+    validate_database_objects(conn)
+
+    for table_name in TABLES:
+
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM main.{quote_identifier(table_name)}"
+        ).fetchone()[0]
+
         logger.info(
-            f"View criada/atualizada: {sql_file.stem}"
+            f"Tabela validada: {table_name} ({count:,} registros)"
         )
 
+    for view_name in VIEW_BUILD_ORDER:
 
-# =====================================
-# VALIDATE VIEWS
-# =====================================
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM main.{quote_identifier(view_name)}"
+        ).fetchone()[0]
 
-def validate_views(conn):
-    """
-    Verifica se as views analíticas do projeto
-    foram criadas corretamente no DuckDB.
-    """
-
-    logger.info("Validando views...")
-
-    expected_views = [
-        "vw_vasco_matches",
-        "vw_vasco_player_match_statistics",
-        "vw_vasco_team_period_statistics",
-        "vw_vasco_team_statistics",
-        "vw_vasco_player_season_metrics",
-    ]
-
-    views = conn.execute("""
-        SELECT view_name
-        FROM duckdb_views()
-        WHERE view_name LIKE 'vw_vasco_%'
-        ORDER BY view_name
-    """).fetchall()
-
-    existing_views = [view[0] for view in views]
-
-    missing_views = [
-        view
-        for view in expected_views
-        if view not in existing_views
-    ]
-
-    if missing_views:
-
-        raise RuntimeError(
-            "Views não encontradas:\n"
-            + "\n".join(missing_views)
+        logger.info(
+            f"View validada: {view_name} ({count:,} registros)"
         )
 
-    logger.info("Views analíticas validadas:")
+    logger.info("Todas as estruturas foram validadas.")
 
-    for view_name in existing_views:
-
-        logger.info(f" - {view_name}")
 
 # =====================================
 # MAIN
@@ -222,34 +275,56 @@ def main():
 
     validate_files()
 
-    logger.info(
-        f"Conectando ao DuckDB: {DATABASE_PATH}"
-    )
+    logger.info(f"Conectando ao DuckDB: {DATABASE_PATH}")
 
-    conn = duckdb.connect(
-        str(DATABASE_PATH)
-    )
+    conn = duckdb.connect(str(DATABASE_PATH))
 
     try:
 
-        build_tables(conn)
+        # Verificação antes de qualquer alteração.
+        validate_database_objects(conn)
 
-        build_views(conn)
+        logger.info("Iniciando transação...")
 
-        validate_views(conn)
+        conn.execute("BEGIN TRANSACTION")
+
+        try:
+
+            build_tables(conn)
+
+            build_views(conn)
+
+            validate_structures(conn)
+
+            conn.execute("COMMIT")
+
+            logger.info("Transação confirmada.")
+
+        except Exception:
+
+            logger.exception(
+                "Falha durante a atualização. "
+                "Tentando reverter a transação..."
+            )
+
+            try:
+                conn.execute("ROLLBACK")
+                logger.info("Rollback executado.")
+            except Exception:
+                logger.exception(
+                    "Não foi possível confirmar o rollback."
+                )
+
+            raise
 
     finally:
 
         conn.close()
 
-        logger.info(
-            "Conexão DuckDB encerrada."
-        )
+        logger.info("Conexão DuckDB encerrada.")
 
     logger.info("=" * 50)
-    logger.info(
-        "BUILD ANALYTICS LAYER FINISHED SUCCESSFULLY"
-    )
+    logger.info("BUILD ANALYTICS LAYER FINISHED SUCCESSFULLY")
     logger.info("=" * 50)
 
 
@@ -258,5 +333,4 @@ def main():
 # =====================================
 
 if __name__ == "__main__":
-
     main()
