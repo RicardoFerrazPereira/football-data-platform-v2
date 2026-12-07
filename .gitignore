@@ -98,6 +98,15 @@ Thumbs.db
 
 analytics/database/*.duckdb
 
+# =====================================
 # DuckDB databases
+# =====================================
 *.duckdb
 *.duckdb.wal
+
+# =====================================
+# Estados da coleta de escalações
+# =====================================
+/data/raw/lineups/lineups_state.json
+/backups/lineups_state/
+/backups/matches/
