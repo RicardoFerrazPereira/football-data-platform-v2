@@ -532,6 +532,14 @@ def main():
     # Processa somente arquivos de partidas existentes em matches.parquet.
     match_ids = set(home_teams.keys())
 
+    # Considera somente arquivos cujo nome seja um ID numérico.
+    json_files = [
+        file
+        for file in json_files
+        if file.stem.isdigit()
+    ]
+
+    # Processa somente partidas existentes em matches.parquet.
     arquivos_ignorados = [
         file
         for file in json_files
