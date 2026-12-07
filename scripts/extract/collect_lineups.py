@@ -3,44 +3,26 @@
 # =============================================================================
 # Coleta as escalações das partidas do SofaScore utilizando Playwright.
 #
-# Fluxo:
-#   matches.parquet
-#        ↓
-#   filtro por ano
-#        ↓
-#   seleção opcional por --limit ou --match-id
-#        ↓
-#   consulta ao endpoint de escalações
-#        ↓
-#   JSON bruto em data/raw/lineups
+# Padrões:
+#   - Ano: 2026
+#   - Clubes: todos (use --team-id para filtrar um clube)
+#   - --all-years: considera todos os anos disponíveis no Parquet
 #
-# O processo é incremental:
-# - escalações confirmadas com jogadores são ignoradas;
-# - escalações provisórias são consultadas novamente;
-# - arquivos sem jogadores permanecem como pendentes;
-# - respostas vazias não substituem arquivos anteriores com jogadores;
-# - arquivos JSON são gravados atomicamente.
+# O processo utiliza um estado incremental para evitar abrir milhares de
+# arquivos JSON em todas as execuções.
 #
-# Uso:
-#   python .\scripts\extract\collect_lineups.py 2026
-#
-# Teste limitado:
-#   python .\scripts\extract\collect_lineups.py 2026 --limit 5
-#
-# Teste de uma partida específica:
-#   python .\scripts\extract\collect_lineups.py 2026 --match-id 15235414
-# =============================================================================
-
-
-# =============================================================================
-# IMPORTS
+# A primeira execução cria o estado e NÃO consulta a API.
+# A classificação de partidas ainda não registradas também é local e
+# NÃO consulta a API. A execução seguinte processa as pendências.
 # =============================================================================
 
 import argparse
 import json
 import logging
 import os
+import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +61,12 @@ SAVE_PATH = (
 
 DEFAULT_FILTER_YEAR = 2026
 
+STATE_PATH = SAVE_PATH / "lineups_state.json"
+
+BACKUP_PATH = PROJECT_ROOT / "backups" / "lineups_state"
+
+STATE_SCHEMA_VERSION = 1
+
 HEADLESS = True
 
 SLEEP_BETWEEN_REQUESTS = 2
@@ -107,14 +95,10 @@ class CollectionError(Exception):
 # =============================================================================
 
 def parse_arguments() -> argparse.Namespace:
-    """
-    Lê e valida os argumentos fornecidos pela linha de comando.
-
-    --match-id tem prioridade sobre --limit.
-    """
+    """Lê e valida os filtros da execução."""
 
     parser = argparse.ArgumentParser(
-        description="Coleta escalações das partidas do SofaScore."
+        description="Coleta escalações do SofaScore com controle incremental."
     )
 
     parser.add_argument(
@@ -126,10 +110,16 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--all-years",
+        action="store_true",
+        help="Considera todos os anos disponíveis no matches.parquet.",
+    )
+
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
-        help="Limita a quantidade de partidas processadas.",
+        help="Limita a quantidade de partidas pendentes processadas.",
     )
 
     parser.add_argument(
@@ -143,13 +133,16 @@ def parse_arguments() -> argparse.Namespace:
         "--team-id",
         type=int,
         default=None,
-        help="Filtra partidas de um clube específico pelo ID.",
+        help="Filtra por um clube específico. Sem esse argumento, considera todos.",
     )
 
     args = parser.parse_args()
 
     if not 1 <= args.year <= 9999:
         parser.error("O ano deve estar entre 1 e 9999.")
+
+    if args.all_years and args.year != DEFAULT_FILTER_YEAR:
+        parser.error("Use --all-years sem informar um ano posicional.")
 
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit deve ser maior que zero.")
@@ -167,12 +160,11 @@ def parse_arguments() -> argparse.Namespace:
 # CARREGAMENTO DAS PARTIDAS
 # =============================================================================
 
-def load_matches(year: int) -> pd.DataFrame:
+def load_matches(year: int | None = DEFAULT_FILTER_YEAR) -> pd.DataFrame:
     """
-    Carrega as partidas e filtra pelo ano informado.
+    Carrega e valida o Parquet.
 
-    Valida os campos essenciais, remove registros inválidos,
-    elimina duplicidades e ordena cronologicamente.
+    year=None significa todos os anos.
     """
 
     if not MATCHES_PATH.exists():
@@ -188,6 +180,8 @@ def load_matches(year: int) -> pd.DataFrame:
     required_columns = {
         "match_id",
         "match_date",
+        "home_team_id",
+        "away_team_id",
     }
 
     missing_columns = required_columns - set(df.columns)
@@ -198,14 +192,13 @@ def load_matches(year: int) -> pd.DataFrame:
             f"{sorted(missing_columns)}"
         )
 
-    # Normaliza as datas para garantir consistência no filtro por ano.
     df["match_date"] = pd.to_datetime(
         df["match_date"],
         utc=True,
         errors="coerce",
     )
 
-    invalid_dates = df["match_date"].isna().sum()
+    invalid_dates = int(df["match_date"].isna().sum())
 
     if invalid_dates:
         logger.warning(
@@ -215,13 +208,6 @@ def load_matches(year: int) -> pd.DataFrame:
 
     df = df[df["match_date"].notna()].copy()
 
-    # Filtra pelo ano solicitado.
-    df = df[df["match_date"].dt.year == year].copy()
-
-    # Remove partidas sem identificador.
-    df = df[df["match_id"].notna()].copy()
-
-    # Normaliza os identificadores numéricos.
     numeric_ids = pd.to_numeric(
         df["match_id"],
         errors="coerce",
@@ -233,7 +219,7 @@ def load_matches(year: int) -> pd.DataFrame:
         & (numeric_ids % 1 == 0)
     )
 
-    invalid_ids = (~valid_ids).sum()
+    invalid_ids = int((~valid_ids).sum())
 
     if invalid_ids:
         logger.warning(
@@ -245,21 +231,27 @@ def load_matches(year: int) -> pd.DataFrame:
 
     df["match_id"] = numeric_ids.loc[valid_ids].astype("int64")
 
-    # Evita requisições duplicadas.
+    for col in ("home_team_id", "away_team_id"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
     df = df.drop_duplicates(
         subset=["match_id"],
         keep="first",
     )
 
-    # Ordena cronologicamente.
+    if year is not None:
+        df = df[df["match_date"].dt.year == year].copy()
+
     df = df.sort_values(
         by=["match_date", "match_id"],
         ascending=[True, True],
     ).reset_index(drop=True)
 
+    label = "todos os anos" if year is None else str(year)
+
     logger.info(
         "Matches selecionados para %s: %s",
-        year,
+        label,
         len(df),
     )
 
@@ -319,11 +311,9 @@ def is_valid_lineup_json(data: Any) -> bool:
     if not isinstance(data, dict):
         return False
 
-    # Pelo menos um dos lados precisa existir.
     if "home" not in data and "away" not in data:
         return False
 
-    # Quando presentes, os lados devem ser objetos.
     for side in ("home", "away"):
 
         if side in data and not isinstance(data[side], dict):
@@ -385,10 +375,471 @@ def load_existing_json(
 
 
 # =============================================================================
-# REQUISIÇÃO DE UMA ESCALAÇÃO
+# CONTROLE INCREMENTAL (STATE)
 # =============================================================================
 
+def utc_now() -> str:
+    """Retorna o horário atual em UTC, no formato ISO 8601."""
 
+    return datetime.now(timezone.utc).isoformat()
+
+
+def save_state_atomic(state: dict[str, Any]) -> None:
+    """Grava o estado atomicamente."""
+
+    STATE_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temp_path = STATE_PATH.with_suffix(".json.tmp")
+
+    try:
+        with temp_path.open(
+            "w",
+            encoding="utf-8",
+        ) as file:
+
+            json.dump(
+                state,
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.replace(
+            temp_path,
+            STATE_PATH,
+        )
+
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def load_state() -> dict[str, Any] | None:
+    """
+    Carrega o state.
+
+    Se existir, mas estiver corrompido ou incompatível, interrompe.
+    Nunca recria automaticamente um índice existente.
+    """
+
+    if not STATE_PATH.exists():
+        return None
+
+    try:
+        with STATE_PATH.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+
+            state = json.load(file)
+
+    except (
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ) as exc:
+
+        raise RuntimeError(
+            "State existente não pôde ser lido. "
+            f"Preserve o arquivo e investigue: {exc}"
+        ) from exc
+
+    if not isinstance(state, dict):
+        raise RuntimeError(
+            "State incompatível: raiz não é um objeto JSON."
+        )
+
+    if state.get("schema_version") != STATE_SCHEMA_VERSION:
+        raise RuntimeError(
+            "Versão do state incompatível. "
+            "Não será recriado automaticamente."
+        )
+
+    if not isinstance(state.get("known_match_ids"), list):
+        raise RuntimeError(
+            "State inválido: known_match_ids ausente ou inválido."
+        )
+
+    if not isinstance(state.get("matches"), dict):
+        raise RuntimeError(
+            "State inválido: matches ausente ou inválido."
+        )
+
+    return state
+
+
+def backup_state_once() -> Path | None:
+    """Cria um único backup do state antes de alterá-lo na execução."""
+
+    if not STATE_PATH.exists():
+        return None
+
+    BACKUP_PATH.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    destination = BACKUP_PATH / f"lineups_state_{stamp}.json"
+
+    shutil.copy2(
+        STATE_PATH,
+        destination,
+    )
+
+    logger.info(
+        "Backup do state criado: %s",
+        destination,
+    )
+
+    return destination
+
+
+def new_state() -> dict[str, Any]:
+    """Cria a estrutura inicial do índice incremental."""
+
+    now = utc_now()
+
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "created_at": now,
+        "updated_at": now,
+        "known_match_ids": [],
+        "matches": {},
+    }
+
+
+def filter_matches(
+    all_matches: pd.DataFrame,
+    year: int | None,
+    team_id: int | None,
+) -> pd.DataFrame:
+    """Aplica filtros opcionais de ano e clube."""
+
+    selected = all_matches
+
+    if year is not None:
+        selected = selected[
+            selected["match_date"].dt.year == year
+        ]
+
+    if team_id is not None:
+        selected = selected[
+            (selected["home_team_id"] == team_id)
+            | (selected["away_team_id"] == team_id)
+        ]
+
+    return selected.copy().reset_index(drop=True)
+
+
+def lineup_is_completed(
+    data: dict[str, Any] | None,
+) -> bool:
+    """
+    Uma escalação só é considerada concluída quando:
+    - confirmed é exatamente True;
+    - existe pelo menos um jogador.
+    """
+
+    return (
+        isinstance(data, dict)
+        and data.get("confirmed") is True
+        and count_players(data) > 0
+    )
+
+
+def make_state_entry(
+    match_id: int,
+    match_date: Any,
+    data: dict[str, Any] | None,
+    result: str,
+    attempts: int = 0,
+) -> dict[str, Any]:
+
+    valid_data = isinstance(data, dict)
+
+    players_count = (
+        count_players(data)
+        if valid_data
+        else 0
+    )
+
+    confirmed = (
+        bool(data.get("confirmed") is True)
+        if valid_data
+        else False
+    )
+
+    completed = confirmed and players_count > 0
+
+    return {
+        "match_date": pd.Timestamp(match_date).isoformat(),
+        "status": "completed" if completed else "pending",
+        "attempts": attempts,
+        "last_attempt": None,
+        "last_result": result,
+        "players_count": players_count,
+        "confirmed": confirmed,
+    }
+
+
+def build_bootstrap_state(
+    all_matches: pd.DataFrame,
+    year: int | None,
+    team_id: int | None,
+) -> dict[str, Any]:
+    """
+    Classifica uma única vez os JSONs do escopo inicial.
+
+    Não faz chamadas à API.
+    """
+
+    state = new_state()
+
+    state["known_match_ids"] = sorted(
+        int(value)
+        for value in all_matches["match_id"].tolist()
+    )
+
+    selected = filter_matches(
+        all_matches,
+        year,
+        team_id,
+    )
+
+    logger.info(
+        "Bootstrap local: verificando %s arquivos de escalação.",
+        len(selected),
+    )
+
+    for row in selected.itertuples(index=False):
+
+        match_id = int(row.match_id)
+
+        valid, data = load_existing_json(
+            SAVE_PATH / f"{match_id}.json"
+        )
+
+        entry = make_state_entry(
+            match_id,
+            row.match_date,
+            data if valid else None,
+            "bootstrap",
+        )
+
+        state["matches"][str(match_id)] = entry
+
+    state["updated_at"] = utc_now()
+
+    completed = sum(
+        value["status"] == "completed"
+        for value in state["matches"].values()
+    )
+
+    pending = len(state["matches"]) - completed
+
+    logger.info(
+        "Bootstrap: concluídas=%s | pendentes=%s",
+        completed,
+        pending,
+    )
+
+    return state
+
+
+def reconcile_state(
+    state: dict[str, Any],
+    all_matches: pd.DataFrame,
+) -> bool:
+    """
+    Atualiza os IDs conhecidos a partir do Parquet.
+
+    Não abre JSONs.
+    """
+
+    old_ids = set(
+        int(value)
+        for value in state["known_match_ids"]
+    )
+
+    current_ids = set(
+        int(value)
+        for value in all_matches["match_id"].tolist()
+    )
+
+    added = current_ids - old_ids
+
+    if not added:
+        return False
+
+    state["known_match_ids"] = sorted(
+        old_ids | current_ids
+    )
+
+    state["updated_at"] = utc_now()
+
+    logger.info(
+        "Novos Match IDs encontrados no Parquet: %s",
+        len(added),
+    )
+
+    return True
+
+
+def classify_untracked_matches(
+    state: dict[str, Any],
+    all_matches: pd.DataFrame,
+    year: int | None,
+    team_id: int | None,
+) -> int:
+    """
+    Classifica localmente partidas ainda não presentes no state.
+
+    Permite ampliar o escopo:
+    - de um clube para todos os clubes;
+    - de um ano para todos os anos;
+    - de um ano para outro.
+
+    Não faz chamadas à API.
+    """
+
+    selected = filter_matches(
+        all_matches,
+        year,
+        team_id,
+    )
+
+    tracked = set(
+        state["matches"].keys()
+    )
+
+    missing = selected[
+        ~selected["match_id"]
+        .astype("int64")
+        .astype(str)
+        .isin(tracked)
+    ]
+
+    if missing.empty:
+        return 0
+
+    logger.info(
+        "Classificando localmente %s partida(s) novas no escopo.",
+        len(missing),
+    )
+
+    for row in missing.itertuples(index=False):
+
+        match_id = int(row.match_id)
+
+        valid, data = load_existing_json(
+            SAVE_PATH / f"{match_id}.json"
+        )
+
+        state["matches"][str(match_id)] = make_state_entry(
+            match_id,
+            row.match_date,
+            data if valid else None,
+            "scope_classification",
+        )
+
+    state["updated_at"] = utc_now()
+
+    return len(missing)
+
+
+def select_pending_matches(
+    all_matches: pd.DataFrame,
+    state: dict[str, Any],
+    year: int | None,
+    team_id: int | None,
+    match_id: int | None,
+    limit: int | None,
+) -> pd.DataFrame:
+    """
+    Seleciona partidas pendentes usando o state.
+
+    Não abre JSONs para identificar pendências.
+    """
+
+    selected = filter_matches(
+        all_matches,
+        year,
+        team_id,
+    )
+
+    if match_id is not None:
+
+        selected = selected[
+            selected["match_id"] == match_id
+        ].copy()
+
+        if selected.empty:
+            raise ValueError(
+                f"Match ID {match_id} não encontrado nos filtros informados."
+            )
+
+        return selected.reset_index(drop=True)
+
+    pending_ids = {
+        int(match_key)
+        for match_key, entry in state["matches"].items()
+        if entry.get("status") == "pending"
+    }
+
+    selected = selected[
+        selected["match_id"].isin(pending_ids)
+    ].copy()
+
+    if limit is not None:
+        selected = selected.head(limit)
+
+    return selected.reset_index(drop=True)
+
+
+def update_state_after_match(
+    state: dict[str, Any],
+    match_id: int,
+    result: str,
+    match_date: Any,
+) -> None:
+    """Atualiza o estado após o processamento de uma partida."""
+
+    key = str(match_id)
+
+    previous = state["matches"].get(key, {})
+
+    valid, data = load_existing_json(
+        SAVE_PATH / f"{match_id}.json"
+    )
+
+    attempts = int(previous.get("attempts", 0)) + 1
+
+    entry = make_state_entry(
+        match_id,
+        match_date,
+        data if valid else None,
+        result,
+        attempts=attempts,
+    )
+
+    entry["last_attempt"] = utc_now()
+    entry["last_result"] = result
+
+    state["matches"][key] = entry
+    state["updated_at"] = utc_now()
+
+
+# =============================================================================
+# REQUISIÇÃO DE UMA ESCALAÇÃO
+# =============================================================================
 def fetch_lineup(
     page: Any,
     match_id: int,
@@ -404,10 +855,6 @@ def fetch_lineup(
         FatalHTTPError: HTTP 403 ou 429.
         NonRetryableHTTPError: outros erros HTTP 4xx.
         CollectionError: falhas técnicas e erros HTTP 5xx.
-
-    Diagnóstico:
-        Quando recebe HTTP 403, registra informações da resposta
-        para ajudar a identificar a origem da recusa de acesso.
     """
 
     url = f"{BASE_URL}/{match_id}/lineups"
@@ -433,12 +880,6 @@ def fetch_lineup(
 
     # -------------------------------------------------------------------------
     # DIAGNÓSTICO HTTP 403
-    # -------------------------------------------------------------------------
-    # Registra informações da resposta para identificar possíveis restrições
-    # de acesso, páginas de proteção ou recusas do servidor.
-    #
-    # Por segurança, somente cabeçalhos selecionados são registrados.
-    # Cookies e cabeçalhos de autenticação não são coletados.
     # -------------------------------------------------------------------------
 
     if status == 403:
@@ -475,12 +916,9 @@ def fetch_lineup(
                     header_value,
                 )
 
-        # Tenta ler o corpo da resposta para identificar se o servidor
-        # devolveu JSON, HTML ou alguma mensagem de proteção.
         try:
             response_body = response.text()
 
-            # Limita o tamanho do conteúdo registrado no log.
             if len(response_body) > 1500:
                 response_body = (
                     response_body[:1500]
@@ -529,7 +967,7 @@ def fetch_lineup(
         return None
 
     # -------------------------------------------------------------------------
-    # HTTP 403/429: interrompe a coleta por bloqueio ou restrição de acesso.
+    # HTTP 403/429: interrompe a coleta.
     # -------------------------------------------------------------------------
 
     if status in (403, 429):
@@ -833,116 +1271,160 @@ def process_match(
 # =============================================================================
 # FUNÇÃO PRINCIPAL
 # =============================================================================
-
 def main() -> None:
-    """Executa o processo completo de coleta de escalações."""
+    """Executa a coleta incremental de escalações."""
 
     args = parse_arguments()
 
-    logger.info("=" * 60)
-    logger.info("COLETA DE ESCALAÇÕES")
-    logger.info("=" * 60)
+    selected_year = (
+        None
+        if args.all_years
+        else args.year
+    )
 
-    logger.info("Ano selecionado: %s", args.year)
-    logger.info("Diretório de saída: %s", SAVE_PATH)
+    year_label = (
+        "todos os anos"
+        if selected_year is None
+        else str(selected_year)
+    )
 
-    # Carrega as partidas do ano solicitado.
-    matches = load_matches(args.year)
+    team_label = (
+        "todos os clubes"
+        if args.team_id is None
+        else f"Team ID {args.team_id}"
+    )
 
-   # --match-id tem prioridade sobre os demais filtros.
-    if args.match_id is not None:
+    logger.info("=" * 68)
+    logger.info("COLETA INCREMENTAL DE ESCALAÇÕES")
+    logger.info("Ano: %s | Clubes: %s", year_label, team_label)
+    logger.info("=" * 68)
 
-        matches = matches[
-            matches["match_id"] == args.match_id
-        ].copy()
+    SAVE_PATH.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-        if matches.empty:
-            raise ValueError(
-                f"Match ID {args.match_id} não encontrado "
-                f"entre as partidas de {args.year}."
-            )
+    # Carrega o Parquet uma única vez.
+    all_matches = load_matches(selected_year)
+
+    # Carrega o estado incremental.
+    state = load_state()
+
+    # -------------------------------------------------------------------------
+    # PRIMEIRA EXECUÇÃO: BOOTSTRAP LOCAL
+    # -------------------------------------------------------------------------
+    # Classifica os JSONs do escopo solicitado.
+    # Não faz requisições à API.
+    # -------------------------------------------------------------------------
+
+    if state is None:
+
+        logger.warning(
+            "State inexistente. Iniciando bootstrap local."
+        )
+
+        state = build_bootstrap_state(
+            all_matches,
+            selected_year,
+            args.team_id,
+        )
+
+        save_state_atomic(state)
 
         logger.info(
-            "Modo de teste: match-id=%s | Partidas selecionadas: 1",
-            args.match_id,
+            "BOOTSTRAP CONCLUÍDO. Nenhuma requisição à API foi realizada."
         )
 
-    else:
-
-        # Aplica o filtro opcional por clube.
-        if args.team_id is not None:
-
-            matches = matches[
-                (matches["home_team_id"] == args.team_id)
-                | (matches["away_team_id"] == args.team_id)
-            ].copy()
-
-            logger.info(
-                "Filtro por clube aplicado | "
-                "Team ID=%s | Partidas encontradas=%s",
-                args.team_id,
-                len(matches),
-            )
-
-        # Aplica o limite somente às partidas pendentes.
-        if args.limit is not None:
-
-            available_matches = len(matches)
-
-            pending_match_ids = []
-
-            for match_id in matches["match_id"]:
-
-                output_file = SAVE_PATH / f"{match_id}.json"
-
-                file_exists, existing_data = load_existing_json(
-                    output_file
-                )
-
-                if file_exists and existing_data is not None:
-
-                    confirmed = existing_data.get(
-                        "confirmed",
-                        False,
-                    )
-
-                    player_count = count_players(existing_data)
-
-                    if confirmed is True and player_count > 0:
-                        continue
-
-                pending_match_ids.append(match_id)
-
-            matches = matches[
-                matches["match_id"].isin(pending_match_ids)
-            ].head(args.limit).copy()
-
-            logger.info(
-                "Modo de teste: limit=%s | "
-                "Partidas disponíveis=%s | "
-                "Partidas pendentes=%s | "
-                "Partidas selecionadas=%s",
-                args.limit,
-                available_matches,
-                len(pending_match_ids),
-                len(matches),
-            )
-
-        else:
-
-            logger.info(
-                "Modo normal | Partidas a processar: %s",
-                len(matches),
-            )
-
-
-    if matches.empty:
-        logger.warning(
-            "Nenhuma partida selecionada para processamento."
+        logger.info(
+            "Execute novamente o mesmo comando para processar as pendências."
         )
+
         return
 
-    # Inicializa os contadores.
+    # -------------------------------------------------------------------------
+    # RECONCILIAÇÃO
+    # -------------------------------------------------------------------------
+    # Atualiza os IDs conhecidos sem abrir arquivos JSON.
+    # -------------------------------------------------------------------------
+
+    changed = reconcile_state(
+        state,
+        all_matches,
+    )
+
+    # -------------------------------------------------------------------------
+    # CLASSIFICAÇÃO DE PARTIDAS FORA DO ESCOPO ANTERIOR
+    # -------------------------------------------------------------------------
+    # Exemplo:
+    # - Antes: somente Vasco.
+    # - Agora: todos os clubes.
+    #
+    # Somente os arquivos ainda não registrados no state são abertos.
+    # Não há chamadas à API nesta etapa.
+    # -------------------------------------------------------------------------
+
+    newly_classified = classify_untracked_matches(
+        state,
+        all_matches,
+        selected_year,
+        args.team_id,
+    )
+
+    if changed or newly_classified:
+
+        backup_state_once()
+
+        save_state_atomic(state)
+
+    # Se houve ampliação do escopo, primeiro termina a classificação local.
+    # A coleta via API fica para a próxima execução.
+
+    if newly_classified:
+
+        logger.info(
+            "%s partida(s) classificadas localmente. "
+            "Nenhuma chamada à API foi realizada nesta execução. "
+            "Rode novamente para processar as pendências.",
+            newly_classified,
+        )
+
+        return
+
+    # -------------------------------------------------------------------------
+    # SELEÇÃO DAS PENDÊNCIAS
+    # -------------------------------------------------------------------------
+
+    matches = select_pending_matches(
+        all_matches=all_matches,
+        state=state,
+        year=selected_year,
+        team_id=args.team_id,
+        match_id=args.match_id,
+        limit=args.limit,
+    )
+
+    if matches.empty:
+
+        logger.info(
+            "Nenhuma partida pendente para os filtros informados."
+        )
+
+        return
+
+    # -------------------------------------------------------------------------
+    # BACKUP DO STATE
+    # -------------------------------------------------------------------------
+    # Um único backup antes das alterações de status desta execução.
+    # Se já houve backup durante a reconciliação/classificação, não duplica.
+    # -------------------------------------------------------------------------
+
+    if not changed and not newly_classified:
+        backup_state_once()
+
+    # -------------------------------------------------------------------------
+    # CONTADORES
+    # -------------------------------------------------------------------------
+
     counters = {
         "new": 0,
         "updated": 0,
@@ -952,13 +1434,10 @@ def main() -> None:
         "failed": 0,
     }
 
-    # Garante que o diretório de saída exista.
-    SAVE_PATH.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    # -------------------------------------------------------------------------
+    # PLAYWRIGHT
+    # -------------------------------------------------------------------------
 
-    # Inicializa Playwright e administra os recursos do navegador.
     with sync_playwright() as playwright:
 
         browser = playwright.chromium.launch(
@@ -966,11 +1445,13 @@ def main() -> None:
         )
 
         try:
+
             context = browser.new_context(
                 locale="pt-BR"
             )
 
             try:
+
                 page = context.new_page()
 
                 page.set_default_navigation_timeout(
@@ -979,8 +1460,6 @@ def main() -> None:
 
                 total_matches = len(matches)
 
-                # enumerate garante uma posição sequencial correta,
-                # mesmo quando o DataFrame foi filtrado por Match ID.
                 for position, row in enumerate(
                     matches.itertuples(index=False),
                     start=1,
@@ -996,6 +1475,7 @@ def main() -> None:
                     )
 
                     try:
+
                         result = process_match(
                             page,
                             match_id,
@@ -1003,11 +1483,41 @@ def main() -> None:
 
                         counters[result] += 1
 
+                        update_state_after_match(
+                            state,
+                            match_id,
+                            result,
+                            row.match_date,
+                        )
+
+                        # Salva o estado após cada partida.
+                        save_state_atomic(state)
+
                     except FatalHTTPError:
 
                         logger.critical(
-                            "Erro fatal encontrado. Coleta interrompida."
+                            "HTTP 403/429. Coleta interrompida; "
+                            "a partida permanece pendente."
                         )
+
+                        previous = state["matches"].get(
+                            str(match_id),
+                            {},
+                        )
+
+                        state["matches"][str(match_id)] = {
+                            **previous,
+                            "status": "pending",
+                            "attempts": int(
+                                previous.get("attempts", 0)
+                            ) + 1,
+                            "last_attempt": utc_now(),
+                            "last_result": "fatal_http_error",
+                        }
+
+                        state["updated_at"] = utc_now()
+
+                        save_state_atomic(state)
 
                         raise
 
@@ -1020,6 +1530,25 @@ def main() -> None:
 
                         counters["failed"] += 1
 
+                        previous = state["matches"].get(
+                            str(match_id),
+                            {},
+                        )
+
+                        state["matches"][str(match_id)] = {
+                            **previous,
+                            "status": "pending",
+                            "attempts": int(
+                                previous.get("attempts", 0)
+                            ) + 1,
+                            "last_attempt": utc_now(),
+                            "last_result": "unexpected_error",
+                        }
+
+                        state["updated_at"] = utc_now()
+
+                        save_state_atomic(state)
+
                     # Aguarda entre partidas, exceto após a última.
                     if position < total_matches:
                         time.sleep(SLEEP_BETWEEN_REQUESTS)
@@ -1030,32 +1559,62 @@ def main() -> None:
         finally:
             browser.close()
 
-    # Relatório final.
-    logger.info("")
-    logger.info("=" * 60)
-    logger.info("COLETA DE ESCALAÇÕES FINALIZADA")
-    logger.info("=" * 60)
+    # -------------------------------------------------------------------------
+    # RELATÓRIO FINAL
+    # -------------------------------------------------------------------------
 
-    logger.info("Ano: %s", args.year)
-    logger.info("Partidas processadas: %s", len(matches))
-    logger.info("Novas coletas: %s", counters["new"])
-    logger.info("Atualizadas: %s", counters["updated"])
+    logger.info("")
+    logger.info("=" * 68)
+    logger.info("COLETA DE ESCALAÇÕES FINALIZADA")
+    logger.info("=" * 68)
+
     logger.info(
-        "Ignoradas (escalação confirmada): %s",
+        "Ano: %s | Clubes: %s",
+        year_label,
+        team_label,
+    )
+
+    logger.info(
+        "Partidas processadas: %s",
+        len(matches),
+    )
+
+    logger.info(
+        "Novas: %s",
+        counters["new"],
+    )
+
+    logger.info(
+        "Atualizadas: %s",
+        counters["updated"],
+    )
+
+    logger.info(
+        "Ignoradas: %s",
         counters["skipped"],
     )
+
     logger.info(
-        "Pendentes sem jogadores: %s",
+        "Pendentes: %s",
         counters["pending"],
     )
+
     logger.info(
-        "Não encontradas (HTTP 404): %s",
+        "Não encontradas (404): %s",
         counters["not_found"],
     )
-    logger.info("Falhas técnicas: %s", counters["failed"])
-    logger.info("Diretório: %s", SAVE_PATH)
 
-    logger.info("=" * 60)
+    logger.info(
+        "Falhas técnicas: %s",
+        counters["failed"],
+    )
+
+    logger.info(
+        "State: %s",
+        STATE_PATH,
+    )
+
+    logger.info("=" * 68)
 
 
 # =============================================================================

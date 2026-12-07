@@ -104,6 +104,12 @@ def parse_arguments() -> argparse.Namespace:
         help="Limita a quantidade de partidas processadas.",
     )
 
+    parser.add_argument(
+        "--team-id",
+        type=int,
+        help="Filtra as partidas pelo ID de um dos clubes participantes.",
+    )
+
     args = parser.parse_args()
 
     if not 1 <= args.year <= 9999:
@@ -115,12 +121,17 @@ def parse_arguments() -> argparse.Namespace:
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit deve ser maior que zero.")
 
+    if args.team_id is not None and args.team_id <= 0:
+        parser.error("--team-id deve ser um número positivo.")
+
     if args.match_id is not None and (
-        args.limit is not None or args.all_years
+        args.limit is not None
+        or args.all_years
+        or args.team_id is not None
     ):
         parser.error(
             "--match-id não pode ser combinado com "
-            "--limit ou --all-years."
+            "--limit, --all-years ou --team-id."
         )
 
     if args.all_years and args.year != DEFAULT_FILTER_YEAR:
@@ -135,7 +146,10 @@ def parse_arguments() -> argparse.Namespace:
 # LOAD MATCHES
 # =====================================
 
-def load_matches(year: int | None = None) -> pd.DataFrame:
+def load_matches(
+    year: int | None = None,
+    team_id: int | None = None,
+) -> pd.DataFrame:
     """
     Carrega as partidas do Parquet.
 
@@ -183,6 +197,25 @@ def load_matches(year: int | None = None) -> pd.DataFrame:
             "Filtro de ano aplicado: %s",
             year,
         )
+
+    if team_id is not None:
+        required_team_columns = {"home_team_id", "away_team_id"}
+        missing_team_columns = required_team_columns - set(df.columns)
+
+        if missing_team_columns:
+            raise ValueError(
+                "Colunas necessárias para filtrar por equipe ausentes no Parquet: "
+                f"{sorted(missing_team_columns)}"
+            )
+
+        home_ids = pd.to_numeric(df["home_team_id"], errors="coerce")
+        away_ids = pd.to_numeric(df["away_team_id"], errors="coerce")
+
+        df = df[
+            (home_ids == team_id) | (away_ids == team_id)
+        ].copy()
+
+    logger.info("Filtro de equipe aplicado: %s", team_id)
 
     # Aceita somente IDs numéricos, positivos e inteiros.
     numeric_ids = pd.to_numeric(
@@ -560,11 +593,17 @@ def main() -> None:
     else:
         if args.all_years:
             logger.info("Modo de coleta: todos os anos disponíveis.")
-            df_matches = load_matches(year=None)
+            df_matches = load_matches(
+            year=None,
+            team_id=args.team_id,
+        )
 
         else:
             logger.info("Ano selecionado: %s", args.year)
-            df_matches = load_matches(year=args.year)
+            df_matches = load_matches(
+            year=args.year,
+            team_id=args.team_id,
+        )
 
         if args.limit is not None:
             df_matches = df_matches.head(args.limit).copy()
