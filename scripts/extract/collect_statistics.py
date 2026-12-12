@@ -440,6 +440,7 @@ def main():
         print("\nNenhuma partida encontrada. Encerrando.")
         return
 
+    
     # Uma partida específica tem prioridade sobre o limite.
     if args.match_id is not None:
         matches = matches[
@@ -453,8 +454,31 @@ def main():
             )
             return
 
-    elif args.limit is not None:
-        matches = matches.head(args.limit).copy()
+    else:
+        # Identifica partidas que já possuem arquivos válidos.
+        existing_mask = matches["match_id"].apply(
+            lambda match_id: existing_valid_file(int(match_id))
+        )
+
+        existing_count = int(existing_mask.sum())
+
+        # Mantém somente partidas ainda pendentes.
+        matches = matches[~existing_mask].copy()
+
+        print(
+            f"Partidas já existentes ignoradas na seleção: "
+            f"{existing_count}"
+        )
+
+        # Aplica o limite somente às partidas pendentes.
+        if args.limit is not None:
+            matches = matches.head(args.limit).copy()
+
+        if matches.empty:
+            print("\nNenhuma partida pendente para coleta. Encerrando.")
+            return
+
+    
 
     print(f"Partidas selecionadas para processamento: {len(matches)}")
 
