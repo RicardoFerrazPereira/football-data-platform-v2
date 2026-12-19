@@ -110,3 +110,4 @@ analytics/database/*.duckdb
 /data/raw/lineups/lineups_state.json
 /backups/lineups_state/
 /backups/matches/
+/backups/old_views/
