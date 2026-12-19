@@ -43,8 +43,26 @@ TABLES = {
 }
 
 
-# Ordem respeita as dependências entre views.
+# =====================================
+# ANALYTICAL VIEWS
+# =====================================
+
+# A ordem respeita as dependências:
+# primeiro as Views gerais e, depois,
+# as Views específicas do Vasco.
+
 VIEW_BUILD_ORDER = [
+    # Views gerais
+    "vw_matches",
+    "vw_team_match",
+    "vw_player_match_statistics",
+    "vw_team_statistics",
+    "vw_team_period_statistics",
+    "vw_team_season_metrics",
+    "vw_player_season_metrics",
+    "vw_brasileirao_team_round",
+
+    # Views específicas do Vasco
     "vw_vasco_matches",
     "vw_vasco_player_match_statistics",
     "vw_vasco_team_period_statistics",
@@ -108,7 +126,7 @@ def validate_files():
 def validate_database_objects(conn):
     """
     Confirma que as seis estruturas-base são tabelas
-    físicas e as cinco estruturas analíticas são views.
+    físicas e as treze estruturas analíticas são views.
     """
 
     logger.info("Validando estruturas existentes no DuckDB...")
@@ -150,7 +168,10 @@ def validate_database_objects(conn):
             + "\n".join(errors)
         )
 
-    logger.info("As 11 estruturas estão com os tipos corretos.")
+    logger.info(
+        "As 19 estruturas estão com os tipos corretos "
+        "(6 tabelas e 13 views)."
+    )
 
 
 # =====================================
@@ -209,7 +230,8 @@ def build_tables(conn):
 
 def build_views(conn):
     """
-    Executa os SQLs na ordem de dependência definida.
+    Executa os SQLs das treze Views na ordem
+    de dependência definida em VIEW_BUILD_ORDER.
     """
 
     logger.info("Atualizando views analíticas...")
@@ -260,7 +282,7 @@ def validate_structures(conn):
             f"View validada: {view_name} ({count:,} registros)"
         )
 
-    logger.info("Todas as estruturas foram validadas.")
+    logger.info("Todas as 19 estruturas foram validadas.")
 
 
 # =====================================
