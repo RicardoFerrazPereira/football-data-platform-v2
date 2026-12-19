@@ -4,7 +4,7 @@ WITH position_totals AS (
     SELECT
         player_id, team_id, season_id, tournament_id, "position",
         SUM(COALESCE(minutes_played, 0)) AS position_minutes
-    FROM main.vw_vasco_player_match_statistics_deep
+    FROM main.vw_vasco_player_match_statistics
     WHERE "position" IS NOT NULL
     GROUP BY player_id, team_id, season_id, tournament_id, "position"
 ),
@@ -147,7 +147,7 @@ aggregated_base AS (
         SUM(goals_prevented)             AS goals_prevented,      -- NOVO (métrica acumulada)
         SUM(keeper_save_value)           AS keeper_save_value     -- NOVO (ver nota)
 
-    FROM main.vw_vasco_player_match_statistics_deep
+    FROM main.vw_vasco_player_match_statistics
     GROUP BY player_id, team_id, season_id, tournament_id
 ),
 
