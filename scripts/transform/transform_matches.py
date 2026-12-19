@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # =====================================
 
 MATCHES_PATH = Path("data/raw/matches/matches.json")
+MATCH_DETAILS_PATH = Path("data/raw/match_details")
 
 PROCESSED_PATH = Path("data/processed")
 PROCESSED_PATH.mkdir(parents=True, exist_ok=True)
@@ -238,6 +239,145 @@ def remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # =====================================
+# EXTRACT MATCH ROUNDS
+# =====================================
+
+
+def load_match_rounds() -> dict:
+    """
+    Lê os arquivos de detalhes das partidas e extrai:
+    match_id -> event.roundInfo.round
+
+    A identificação da partida é obtida pelo nome do arquivo.
+    Rodadas ausentes permanecem sem valor.
+    """
+
+    if not MATCH_DETAILS_PATH.exists():
+        raise FileNotFoundError(
+            f"Diretório não encontrado: {MATCH_DETAILS_PATH}"
+        )
+
+    detail_files = sorted(
+        MATCH_DETAILS_PATH.glob("*.json")
+    )
+
+    if not detail_files:
+        logger.warning(
+            "Nenhum arquivo JSON encontrado em match_details."
+        )
+        return {}
+
+    rounds_by_match_id = {}
+
+    invalid_rounds = 0
+    invalid_filenames = 0
+
+    logger.info(
+        f"Arquivos de detalhes encontrados: {len(detail_files)}"
+    )
+
+    for file_path in detail_files:
+
+        try:
+            match_id = int(file_path.stem)
+        except ValueError:
+            invalid_filenames += 1
+            logger.warning(
+                f"Nome de arquivo ignorado (ID inválido): {file_path.name}"
+            )
+            continue
+
+        with open(file_path, "r", encoding="utf-8") as file:
+            details = json.load(file)
+
+        if not isinstance(details, dict):
+            logger.warning(
+                f"Formato inválido no arquivo: {file_path.name}"
+            )
+            continue
+
+        event = details.get("event")
+
+        if not isinstance(event, dict):
+            continue
+
+        round_info = event.get("roundInfo")
+
+        if not isinstance(round_info, dict):
+            continue
+
+        raw_round = round_info.get("round")
+
+        if raw_round is None:
+            continue
+
+        try:
+            numeric_round = float(raw_round)
+
+            if not numeric_round.is_integer():
+                raise ValueError
+
+            round_number = int(numeric_round)
+
+        except (TypeError, ValueError):
+            invalid_rounds += 1
+
+            logger.warning(
+                f"Rodada inválida na partida {match_id}: {raw_round}"
+            )
+            continue
+
+        rounds_by_match_id[match_id] = round_number
+
+    logger.info(
+        f"Partidas com rodada identificada: {len(rounds_by_match_id)}"
+    )
+
+    logger.info(
+        f"Registros com rodada inválida: {invalid_rounds}"
+    )
+
+    if invalid_filenames:
+        logger.warning(
+            f"Arquivos com nome inválido ignorados: {invalid_filenames}"
+        )
+
+    return rounds_by_match_id
+
+
+def add_match_rounds(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Incorpora a rodada ao DataFrame de partidas,
+    relacionando os registros pelo match_id.
+    """
+
+    rounds_by_match_id = load_match_rounds()
+
+    df = df.copy()
+
+    df["round"] = (
+        df["match_id"]
+        .map(rounds_by_match_id)
+        .astype("Int64")
+    )
+
+    matches_with_round = df["round"].notna().sum()
+    matches_without_round = df["round"].isna().sum()
+
+    logger.info("Rodadas incorporadas ao DataFrame.")
+
+    logger.info(
+        f"Partidas com rodada: {matches_with_round}"
+    )
+
+    logger.info(
+        f"Partidas sem rodada: {matches_without_round}"
+    )
+
+    return df
+
+
+# =====================================
 # DATE CONVERSION
 # =====================================
 
@@ -327,6 +467,14 @@ def save_parquet(df: pd.DataFrame):
                 "a gravação do Parquet."
             )
 
+        if not validation_df["round"].astype("Int64").equals(
+            df["round"]
+        ):
+            raise ValueError(
+                "As rodadas foram alteradas durante "
+                "a gravação do Parquet."
+            )
+
         # Substitui o arquivo definitivo somente após validação.
         os.replace(TEMP_FILE, OUTPUT_FILE)
 
@@ -360,6 +508,29 @@ def log_final_report(df: pd.DataFrame):
     logger.info(
         f"Partidas sem data: {df['match_date'].isna().sum()}"
     )
+
+    logger.info(
+        f"Partidas com rodada: {df['round'].notna().sum()}"
+    )
+
+    logger.info(
+        f"Partidas sem rodada: {df['round'].isna().sum()}"
+    )
+
+    if df["round"].notna().any():
+
+        logger.info(
+            f"Rodadas distintas identificadas: "
+            f"{df['round'].nunique()}"
+        )
+
+        logger.info(
+            f"Menor rodada: {df['round'].min()}"
+        )
+
+        logger.info(
+            f"Maior rodada: {df['round'].max()}"
+        )
 
     valid_dates = df["match_date"].dropna()
 
@@ -396,6 +567,8 @@ def main():
     df = validate_team_ids(df)
 
     df = remove_duplicates(df)
+
+    df = add_match_rounds(df)
 
     df = convert_dates(df)
 
