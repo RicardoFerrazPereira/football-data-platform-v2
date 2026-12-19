@@ -136,6 +136,20 @@ def parse_arguments() -> argparse.Namespace:
         help="Filtra por um clube específico. Sem esse argumento, considera todos.",
     )
 
+    parser.add_argument(
+        "--tournament-id",
+        type=int,
+        default=None,
+        help="Filtra por um torneio específico.",
+    )
+
+    parser.add_argument(
+        "--season-id",
+        type=int,
+        default=None,
+        help="Filtra por uma temporada específica (Season ID).",
+    )
+
     args = parser.parse_args()
 
     if not 1 <= args.year <= 9999:
@@ -152,6 +166,12 @@ def parse_arguments() -> argparse.Namespace:
 
     if args.team_id is not None and args.team_id <= 0:
         parser.error("--team-id deve ser maior que zero.")
+
+    if args.tournament_id is not None and args.tournament_id <= 0:
+        parser.error("--tournament-id deve ser maior que zero.")
+
+    if args.season_id is not None and args.season_id <= 0:
+        parser.error("--season-id deve ser maior que zero.")
 
     return args
 
@@ -520,8 +540,10 @@ def filter_matches(
     all_matches: pd.DataFrame,
     year: int | None,
     team_id: int | None,
+    tournament_id: int | None,
+    season_id: int | None,
 ) -> pd.DataFrame:
-    """Aplica filtros opcionais de ano e clube."""
+    """Aplica filtros opcionais de ano, clube, torneio e temporada."""
 
     selected = all_matches
 
@@ -529,6 +551,34 @@ def filter_matches(
         selected = selected[
             selected["match_date"].dt.year == year
         ]
+
+    if tournament_id is not None:
+        if "tournament_id" not in selected.columns:
+            raise ValueError(
+                "Filtro --tournament-id solicitado, mas a coluna "
+                "'tournament_id' não existe no Parquet."
+            )
+
+        tournament_values = pd.to_numeric(
+            selected["tournament_id"],
+            errors="coerce",
+        )
+
+        selected = selected[tournament_values == tournament_id]
+
+    if season_id is not None:
+        if "season_id" not in selected.columns:
+            raise ValueError(
+                "Filtro --season-id solicitado, mas a coluna "
+                "'season_id' não existe no Parquet."
+            )
+
+        season_values = pd.to_numeric(
+            selected["season_id"],
+            errors="coerce",
+        )
+
+        selected = selected[season_values == season_id]
 
     if team_id is not None:
         selected = selected[
@@ -594,6 +644,8 @@ def build_bootstrap_state(
     all_matches: pd.DataFrame,
     year: int | None,
     team_id: int | None,
+    tournament_id: int | None,
+    season_id: int | None,
 ) -> dict[str, Any]:
     """
     Classifica uma única vez os JSONs do escopo inicial.
@@ -612,6 +664,8 @@ def build_bootstrap_state(
         all_matches,
         year,
         team_id,
+        tournament_id,
+        season_id,
     )
 
     logger.info(
@@ -698,6 +752,8 @@ def classify_untracked_matches(
     all_matches: pd.DataFrame,
     year: int | None,
     team_id: int | None,
+    tournament_id: int | None,
+    season_id: int | None,
 ) -> int:
     """
     Classifica localmente partidas ainda não presentes no state.
@@ -714,6 +770,8 @@ def classify_untracked_matches(
         all_matches,
         year,
         team_id,
+        tournament_id,
+        season_id,
     )
 
     tracked = set(
@@ -760,6 +818,8 @@ def select_pending_matches(
     state: dict[str, Any],
     year: int | None,
     team_id: int | None,
+    tournament_id: int | None,
+    season_id: int | None,
     match_id: int | None,
     limit: int | None,
 ) -> pd.DataFrame:
@@ -773,6 +833,8 @@ def select_pending_matches(
         all_matches,
         year,
         team_id,
+        tournament_id,
+        season_id,
     )
 
     if match_id is not None:
@@ -1294,9 +1356,27 @@ def main() -> None:
         else f"Team ID {args.team_id}"
     )
 
+    tournament_label = (
+        "todos os torneios"
+        if args.tournament_id is None
+        else f"Tournament ID {args.tournament_id}"
+    )
+
+    season_label = (
+        "todas as temporadas"
+        if args.season_id is None
+        else f"Season ID {args.season_id}"
+    )
+
     logger.info("=" * 68)
     logger.info("COLETA INCREMENTAL DE ESCALAÇÕES")
-    logger.info("Ano: %s | Clubes: %s", year_label, team_label)
+    logger.info(
+        "Ano: %s | Torneio: %s | Temporada: %s | Clubes: %s",
+        year_label,
+        tournament_label,
+        season_label,
+        team_label,
+    )
     logger.info("=" * 68)
 
     SAVE_PATH.mkdir(
@@ -1327,6 +1407,8 @@ def main() -> None:
             all_matches,
             selected_year,
             args.team_id,
+            args.tournament_id,
+            args.season_id,
         )
 
         save_state_atomic(state)
@@ -1368,6 +1450,8 @@ def main() -> None:
         all_matches,
         selected_year,
         args.team_id,
+        args.tournament_id,
+        args.season_id,
     )
 
     if changed or newly_classified:
@@ -1399,6 +1483,8 @@ def main() -> None:
         state=state,
         year=selected_year,
         team_id=args.team_id,
+        tournament_id=args.tournament_id,
+        season_id=args.season_id,
         match_id=args.match_id,
         limit=args.limit,
     )
@@ -1569,8 +1655,10 @@ def main() -> None:
     logger.info("=" * 68)
 
     logger.info(
-        "Ano: %s | Clubes: %s",
+        "Ano: %s | Torneio: %s | Temporada: %s | Clubes: %s",
         year_label,
+        tournament_label,
+        season_label,
         team_label,
     )
 
