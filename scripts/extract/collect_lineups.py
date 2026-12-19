@@ -59,7 +59,7 @@ SAVE_PATH = (
     PROJECT_ROOT / "data" / "raw" / "lineups"
 )
 
-DEFAULT_FILTER_YEAR = 2026
+DEFAULT_FILTER_YEAR = datetime.now().year
 
 STATE_PATH = SAVE_PATH / "lineups_state.json"
 
